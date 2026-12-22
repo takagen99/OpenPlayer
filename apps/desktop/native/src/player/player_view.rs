@@ -74,6 +74,14 @@ use super::{
 };
 
 const CHROME_IDLE: Duration = Duration::from_secs(3);
+/// How far the pointer may drift from the click that hid the controls before a move shows them
+/// again: a hand nudges the mouse a pixel or two while clicking.
+const CLICK_HIDE_SLOP: f32 = 8.;
+/// While the controls fade in or out, a frame is drawn at least this often. The window's own
+/// animation frame requests aren't served on Windows while the pointer rests and video presents
+/// through DirectComposition, so the fade froze and then jumped to its end a second later.
+const CHROME_FRAME: Duration = Duration::from_millis(16);
+
 const FEEDBACK_TIME: Duration = Duration::from_millis(1100);
 const SETTLE_TIME: Duration = Duration::from_millis(450);
 const AUDIO_BAR_CYCLE: f64 = 2.6;
@@ -121,6 +129,13 @@ pub(super) struct PlayerView {
     fit_scheduled: bool,
     last_activity: Instant,
     last_pointer: Option<Point<Pixels>>,
+    /// Where a click hid the controls; moves closer than [`CLICK_HIDE_SLOP`] leave them hidden.
+    click_hidden_at: Option<Point<Pixels>>,
+    /// Commands run so far ([`Self::send_in_window`]): a press on the control bar that ran none
+    /// was on its empty background.
+    pub(super) commands_sent: u64,
+    /// A press on the control bar, with [`Self::commands_sent`] at that moment.
+    pub(super) bar_press: Option<u64>,
     was_hovered: bool,
     pointer_exited: bool,
     chrome_visible: bool,
@@ -137,6 +152,8 @@ pub(super) struct PlayerView {
     sample_task: Option<Task<()>>,
     sample_until: Instant,
     transport_tick: Option<Task<()>>,
+    /// Draws the controls' show and hide animation frame by frame; see [`CHROME_FRAME`].
+    chrome_tick: Option<Task<()>>,
     idle_task: Option<Task<()>>,
     feedback_task: Option<Task<()>>,
     indicator: Option<(&'static str, SharedString)>,
@@ -292,6 +309,9 @@ impl PlayerView {
             fit_scheduled: false,
             last_activity: now,
             last_pointer: None,
+            click_hidden_at: None,
+            commands_sent: 0,
+            bar_press: None,
             was_hovered: false,
             pointer_exited: false,
             chrome_visible: false,
@@ -310,6 +330,7 @@ impl PlayerView {
             sample_task: None,
             sample_until: now + SETTLE_TIME,
             transport_tick: None,
+            chrome_tick: None,
             idle_task: None,
             feedback_task: None,
             indicator: None,
@@ -1115,6 +1136,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commands_sent = self.commands_sent.wrapping_add(1);
         if kind != "contextItem" {
             self.send(kind, value, cx);
             return;
@@ -1186,11 +1208,38 @@ impl PlayerView {
     }
 
     fn activity(&mut self, cx: &mut Context<Self>) {
+        self.click_hidden_at = None;
         if self.last_activity.elapsed() >= CHROME_IDLE {
             cx.notify();
         }
         self.last_activity = Instant::now();
         self.arm_idle(cx);
+    }
+
+    /// Hides the controls now, as [`CHROME_IDLE`] without activity would, after a click at `at`:
+    /// the next click, or a move farther than [`CLICK_HIDE_SLOP`] from it, shows them again.
+    pub(super) fn hide_chrome(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.click_hidden_at = Some(at);
+        let now = Instant::now();
+        self.last_activity = now.checked_sub(CHROME_IDLE).unwrap_or(now);
+        cx.notify();
+    }
+
+    /// A press on the control bar ([`Self::bar_press`]) ends at `at`. Once every handler of the
+    /// click has run, one that ran no command (the bar's empty background, not a button, the
+    /// seek bar or a time label) hides the controls as a click on the video does.
+    pub(super) fn bar_release(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(sent) = self.bar_press.take() else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |view, cx| {
+                if view.commands_sent == sent && view.chrome_visible {
+                    view.hide_chrome(at, cx);
+                }
+            });
+        });
     }
 
     fn arm_idle(&mut self, cx: &Context<Self>) {
@@ -1476,6 +1525,24 @@ impl Render for PlayerView {
             self.reduced_motion,
             window,
         );
+        // The spring settles long after the fade looks done: frames stop once it is out of sight
+        // or fully shown.
+        let alpha = chrome.target().alpha();
+        let fading = chrome.is_animating()
+            && if show_chrome {
+                alpha < 0.99
+            } else {
+                alpha > 0.01
+            };
+        if fading && self.chrome_tick.is_none() {
+            self.chrome_tick = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(CHROME_FRAME).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.chrome_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
         let panel = motion(
             &mut self.panel_motion,
             self.clock,
@@ -1527,7 +1594,14 @@ impl Render for PlayerView {
                                 }
                                 if view.last_pointer != Some(event.position) {
                                     view.last_pointer = Some(event.position);
-                                    view.activity(cx);
+                                    // A nudge while clicking leaves controls a click hid hidden.
+                                    let nudged = view.click_hidden_at.is_some_and(|at| {
+                                        let d = event.position - at;
+                                        f32::from(d.x).hypot(f32::from(d.y)) < CLICK_HIDE_SLOP
+                                    });
+                                    if !nudged {
+                                        view.activity(cx);
+                                    }
                                     view.track_filmstrip(event.position, cx);
                                 }
                                 if !view.move_mini(event, cx) {

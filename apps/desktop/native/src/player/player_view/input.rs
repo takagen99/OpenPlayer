@@ -35,6 +35,8 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Shown before this click: a single click on playing video hides them again.
+        let chrome_was_visible = self.chrome_visible;
         self.activity(cx);
         if self.picker_open {
             return;
@@ -68,6 +70,11 @@ impl PlayerView {
         self.last_stage_click = Some((now, event.position));
         if !window.is_fullscreen() {
             self.drag_origin = Some(event.position);
+        }
+        // A click on the video toggles the controls: shown, it hides them (and the cursor) with
+        // the idle timeout's animation; hidden, `activity` above brought them back.
+        if chrome_was_visible {
+            self.hide_chrome(event.position, cx);
         }
     }
 
