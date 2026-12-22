@@ -127,6 +127,11 @@ pub(super) struct PlayerView {
     last_pointer: Option<Point<Pixels>>,
     /// Where a click hid the controls; moves closer than [`CLICK_HIDE_SLOP`] leave them hidden.
     click_hidden_at: Option<Point<Pixels>>,
+    /// Commands run so far ([`Self::send_in_window`]): a press on the control bar that ran none
+    /// was on its empty background.
+    pub(super) commands_sent: u64,
+    /// A press on the control bar, with [`Self::commands_sent`] at that moment.
+    pub(super) bar_press: Option<u64>,
     was_hovered: bool,
     pointer_exited: bool,
     chrome_visible: bool,
@@ -299,6 +304,8 @@ impl PlayerView {
             last_activity: now,
             last_pointer: None,
             click_hidden_at: None,
+            commands_sent: 0,
+            bar_press: None,
             was_hovered: false,
             pointer_exited: false,
             chrome_visible: false,
@@ -1122,6 +1129,7 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commands_sent = self.commands_sent.wrapping_add(1);
         if kind != "contextItem" {
             self.send(kind, value, cx);
             return;
@@ -1208,6 +1216,23 @@ impl PlayerView {
         let now = Instant::now();
         self.last_activity = now.checked_sub(CHROME_IDLE).unwrap_or(now);
         cx.notify();
+    }
+
+    /// A press on the control bar ([`Self::bar_press`]) ends at `at`. Once every handler of the
+    /// click has run, one that ran no command (the bar's empty background, not a button, the
+    /// seek bar or a time label) hides the controls as a click on the video does.
+    pub(super) fn bar_release(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(sent) = self.bar_press.take() else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = view.update(cx, |view, cx| {
+                if view.commands_sent == sent && view.chrome_visible {
+                    view.hide_chrome(at, cx);
+                }
+            });
+        });
     }
 
     fn arm_idle(&mut self, cx: &Context<Self>) {

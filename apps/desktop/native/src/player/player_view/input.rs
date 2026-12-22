@@ -71,9 +71,9 @@ impl PlayerView {
         if !window.is_fullscreen() {
             self.drag_origin = Some(event.position);
         }
-        // A click on playing video toggles the controls: shown, it hides them (and the cursor)
-        // as the idle timeout would; hidden, `activity` above brought them back.
-        if chrome_was_visible && self.ui.loaded && self.ui.playing {
+        // A click on the video toggles the controls: shown, it hides them (and the cursor) with
+        // the idle timeout's animation; hidden, `activity` above brought them back.
+        if chrome_was_visible {
             self.hide_chrome(event.position, cx);
         }
     }
