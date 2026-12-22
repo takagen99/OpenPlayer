@@ -74,6 +74,10 @@ use super::{
 };
 
 const CHROME_IDLE: Duration = Duration::from_secs(3);
+/// How far the pointer may drift from the click that hid the controls before a move shows them
+/// again: a hand nudges the mouse a pixel or two while clicking.
+const CLICK_HIDE_SLOP: f32 = 8.;
+
 const FEEDBACK_TIME: Duration = Duration::from_millis(1100);
 const SETTLE_TIME: Duration = Duration::from_millis(450);
 const AUDIO_BAR_CYCLE: f64 = 2.6;
@@ -121,6 +125,8 @@ pub(super) struct PlayerView {
     fit_scheduled: bool,
     last_activity: Instant,
     last_pointer: Option<Point<Pixels>>,
+    /// Where a click hid the controls; moves closer than [`CLICK_HIDE_SLOP`] leave them hidden.
+    click_hidden_at: Option<Point<Pixels>>,
     was_hovered: bool,
     pointer_exited: bool,
     chrome_visible: bool,
@@ -292,6 +298,7 @@ impl PlayerView {
             fit_scheduled: false,
             last_activity: now,
             last_pointer: None,
+            click_hidden_at: None,
             was_hovered: false,
             pointer_exited: false,
             chrome_visible: false,
@@ -1186,11 +1193,21 @@ impl PlayerView {
     }
 
     fn activity(&mut self, cx: &mut Context<Self>) {
+        self.click_hidden_at = None;
         if self.last_activity.elapsed() >= CHROME_IDLE {
             cx.notify();
         }
         self.last_activity = Instant::now();
         self.arm_idle(cx);
+    }
+
+    /// Hides the controls now, as [`CHROME_IDLE`] without activity would, after a click at `at`:
+    /// the next click, or a move farther than [`CLICK_HIDE_SLOP`] from it, shows them again.
+    pub(super) fn hide_chrome(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.click_hidden_at = Some(at);
+        let now = Instant::now();
+        self.last_activity = now.checked_sub(CHROME_IDLE).unwrap_or(now);
+        cx.notify();
     }
 
     fn arm_idle(&mut self, cx: &Context<Self>) {
@@ -1527,7 +1544,14 @@ impl Render for PlayerView {
                                 }
                                 if view.last_pointer != Some(event.position) {
                                     view.last_pointer = Some(event.position);
-                                    view.activity(cx);
+                                    // A nudge while clicking leaves controls a click hid hidden.
+                                    let nudged = view.click_hidden_at.is_some_and(|at| {
+                                        let d = event.position - at;
+                                        f32::from(d.x).hypot(f32::from(d.y)) < CLICK_HIDE_SLOP
+                                    });
+                                    if !nudged {
+                                        view.activity(cx);
+                                    }
                                     view.track_filmstrip(event.position, cx);
                                 }
                                 if !view.move_mini(event, cx) {
