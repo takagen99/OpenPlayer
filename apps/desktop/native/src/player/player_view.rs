@@ -77,6 +77,10 @@ const CHROME_IDLE: Duration = Duration::from_secs(3);
 /// How far the pointer may drift from the click that hid the controls before a move shows them
 /// again: a hand nudges the mouse a pixel or two while clicking.
 const CLICK_HIDE_SLOP: f32 = 8.;
+/// While the controls fade in or out, a frame is drawn at least this often. The window's own
+/// animation frame requests aren't served on Windows while the pointer rests and video presents
+/// through DirectComposition, so the fade froze and then jumped to its end a second later.
+const CHROME_FRAME: Duration = Duration::from_millis(16);
 
 const FEEDBACK_TIME: Duration = Duration::from_millis(1100);
 const SETTLE_TIME: Duration = Duration::from_millis(450);
@@ -148,6 +152,8 @@ pub(super) struct PlayerView {
     sample_task: Option<Task<()>>,
     sample_until: Instant,
     transport_tick: Option<Task<()>>,
+    /// Draws the controls' show and hide animation frame by frame; see [`CHROME_FRAME`].
+    chrome_tick: Option<Task<()>>,
     idle_task: Option<Task<()>>,
     feedback_task: Option<Task<()>>,
     indicator: Option<(&'static str, SharedString)>,
@@ -324,6 +330,7 @@ impl PlayerView {
             sample_task: None,
             sample_until: now + SETTLE_TIME,
             transport_tick: None,
+            chrome_tick: None,
             idle_task: None,
             feedback_task: None,
             indicator: None,
@@ -1518,6 +1525,24 @@ impl Render for PlayerView {
             self.reduced_motion,
             window,
         );
+        // The spring settles long after the fade looks done: frames stop once it is out of sight
+        // or fully shown.
+        let alpha = chrome.target().alpha();
+        let fading = chrome.is_animating()
+            && if show_chrome {
+                alpha < 0.99
+            } else {
+                alpha > 0.01
+            };
+        if fading && self.chrome_tick.is_none() {
+            self.chrome_tick = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(CHROME_FRAME).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.chrome_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
         let panel = motion(
             &mut self.panel_motion,
             self.clock,
