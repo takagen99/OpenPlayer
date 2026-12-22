@@ -43,7 +43,7 @@ Use Rust 1.100.0 from the repository toolchain file. Commands run from the repos
 | --- | --- | --- |
 | Windows x64 | Restore the pinned libmpv runtime, set PATH, install NSIS. [Windows instructions](../windows-gpui.md) | `./apps/desktop/scripts/build-windows.ps1` |
 | macOS | Xcode tools, Homebrew mpv and pkg-config for local builds. [CI restores a verified runtime on Intel](../native-deps/README.md) | The [packaging action](../../.github/actions/build-desktop-packages/action.yml) creates an app bundle, embeds its dylibs, signs it and builds a DMG. |
-| Linux x64 | [Distribution development packages](../../apps/desktop/scripts/install-linux-build-deps.sh) and a Vulkan driver | `bash apps/desktop/scripts/build-linux.sh` creates a .deb and an AppImage. |
+| Linux x64 or ARM64 | [Distribution development packages](../../apps/desktop/scripts/install-linux-build-deps.sh) and a Vulkan driver | `bash apps/desktop/scripts/build-linux.sh` creates a .deb and an AppImage for the machine's architecture (amd64 or arm64, such as an NVIDIA GB10). The in-app updater offers official releases on x64 only. |
 
 ~~~sh
 cargo run --locked -p openplayer-desktop -- "/path/to/video.mp4"
