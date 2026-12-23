@@ -5,6 +5,7 @@ mod decode;
 mod filmstrip;
 mod input;
 mod opening;
+mod power;
 pub(super) use opening::FileRequest;
 mod media_properties;
 mod mini_player;
@@ -73,14 +74,9 @@ use super::{
     video::VideoEffect,
 };
 
-const CHROME_IDLE: Duration = Duration::from_secs(3);
 /// How far the pointer may drift from the click that hid the controls before a move shows them
 /// again: a hand nudges the mouse a pixel or two while clicking.
 const CLICK_HIDE_SLOP: f32 = 8.;
-/// While the controls fade in or out, a frame is drawn at least this often. The window's own
-/// animation frame requests aren't served on Windows while the pointer rests and video presents
-/// through DirectComposition, so the fade froze and then jumped to its end a second later.
-const CHROME_FRAME: Duration = Duration::from_millis(16);
 
 const FEEDBACK_TIME: Duration = Duration::from_millis(1100);
 const SETTLE_TIME: Duration = Duration::from_millis(450);
@@ -127,10 +123,14 @@ pub(super) struct PlayerView {
     expected_window_size: Option<gpui::Size<Pixels>>,
     fit_pending: bool,
     fit_scheduled: bool,
+    power: power::PlaybackPower,
     last_activity: Instant,
     last_pointer: Option<Point<Pixels>>,
-    /// Where a click hid the controls; moves closer than [`CLICK_HIDE_SLOP`] leave them hidden.
-    click_hidden_at: Option<Point<Pixels>>,
+    /// A click hid the controls here; they stay hidden, whatever the hide delay and wherever the
+    /// pointer rests, until a click or a move farther than [`CLICK_HIDE_SLOP`] from it.
+    hidden_by_click: Option<Point<Pixels>>,
+    /// The controls were shown when the stage was pressed: its click hides them.
+    press_hides: bool,
     /// Commands run so far ([`Self::send_in_window`]): a press on the control bar that ran none
     /// was on its empty background.
     pub(super) commands_sent: u64,
@@ -139,6 +139,9 @@ pub(super) struct PlayerView {
     was_hovered: bool,
     pointer_exited: bool,
     chrome_visible: bool,
+    #[cfg(all(windows, test))]
+    chrome_alpha: f32,
+    over_controls: [bool; 2],
     clock: Instant,
     playback_clock: PlaybackClock,
     chrome_motion: MotionState,
@@ -152,14 +155,17 @@ pub(super) struct PlayerView {
     sample_task: Option<Task<()>>,
     sample_until: Instant,
     transport_tick: Option<Task<()>>,
-    /// Draws the controls' show and hide animation frame by frame; see [`CHROME_FRAME`].
-    chrome_tick: Option<Task<()>>,
     idle_task: Option<Task<()>>,
     feedback_task: Option<Task<()>>,
     indicator: Option<(&'static str, SharedString)>,
     drag_origin: Option<Point<Pixels>>,
+    stage_press: Option<Point<Pixels>>,
+    single_click: Option<Task<()>>,
     last_stage_click: Option<(Instant, Point<Pixels>)>,
     pub(super) picker_open: bool,
+    pub(super) mouse_gesture: super::interaction::Gesture,
+    #[cfg(all(test, windows))]
+    pub(super) settings_scroll: gpui::ScrollHandle,
     pub(super) search_jump: Option<super::settings::SearchJump>,
     pub(super) settings_search: search_box::SearchBox,
     market_search: search_box::SearchBox,
@@ -194,11 +200,18 @@ impl PlayerView {
         controller: Controller,
         platform: Rc<dyn Platform>,
         update_smoke: Option<UpdateSmoke>,
+        mcp_request: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let owner = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            owner
+                .update(cx, |v, cx| v.may_close_after_exports(window, cx))
+                .unwrap_or(true)
+        });
         // GPUI Fast coalesces requests made while a native HWND is still
         // hidden. A dirty DirectComposition portal must also wake WM_PAINT.
         // Invalidate asynchronously only on actual view changes.
@@ -288,7 +301,7 @@ impl PlayerView {
             pending_files: None,
             video_adapter,
             plans: control::plans::Plans::new(&controller.control_profile(), cx),
-            control: control::Control::load(controller.control_profile()),
+            control: control::Control::load(controller.control_profile(), mcp_request),
             controller,
             plugins: plugins::PluginPanel::default(),
             mini: Default::default(),
@@ -307,14 +320,19 @@ impl PlayerView {
             expected_window_size: None,
             fit_pending: false,
             fit_scheduled: false,
+            power: Default::default(),
             last_activity: now,
             last_pointer: None,
-            click_hidden_at: None,
+            hidden_by_click: None,
+            press_hides: false,
             commands_sent: 0,
             bar_press: None,
             was_hovered: false,
             pointer_exited: false,
             chrome_visible: false,
+            #[cfg(all(windows, test))]
+            chrome_alpha: 0.,
+            over_controls: [false; 2],
             clock: now,
             chrome_motion: MotionState::default(),
             panel_motion: MotionState::default(),
@@ -330,13 +348,17 @@ impl PlayerView {
             sample_task: None,
             sample_until: now + SETTLE_TIME,
             transport_tick: None,
-            chrome_tick: None,
             idle_task: None,
             feedback_task: None,
             indicator: None,
             drag_origin: None,
+            stage_press: None,
+            single_click: None,
             last_stage_click: None,
             picker_open: false,
+            mouse_gesture: Default::default(),
+            #[cfg(all(test, windows))]
+            settings_scroll: Default::default(),
             search_jump: None,
             settings_search: search_box::SearchBox::new(false, cx),
             market_search: search_box::SearchBox::new(true, cx),
@@ -611,7 +633,11 @@ impl PlayerView {
         if self.ui.loaded != state.loaded
             || self.ui.loading != state.loading
             || self.ui.settings != state.settings
+            || self.ui.mouse != state.mouse
+            || self.ui.stream.is_some() != state.stream.is_some()
+            || self.ui.timeline_generation != state.timeline_generation
         {
+            self.cancel_click();
             self.slider_drag = None;
             self.seek_preview = None;
         }
@@ -659,6 +685,10 @@ impl PlayerView {
             self.reset_quick_previews(cx);
         }
         if self.ui.settings != state.settings {
+            #[cfg(all(test, windows))]
+            {
+                self.settings_scroll = Default::default();
+            }
             self.search_jump = None;
             self.settings_search = search_box::SearchBox::new(false, cx);
             #[cfg(windows)]
@@ -673,7 +703,12 @@ impl PlayerView {
         if self.ui.advancing != state.advancing {
             openplayer_tasks::BACKGROUND.observe(state.advancing, false);
         }
+        if self.ui.hide_delay != state.hide_delay {
+            self.idle_task = None;
+            self.last_activity = Instant::now();
+        }
         self.ui = state;
+        self.sync_playback_power(cx);
         self.sync_catalog_playback(cx);
         self.sync_text_track();
         self.deliver_guest_events(view_events, cx);
@@ -794,7 +829,7 @@ impl PlayerView {
             self.preview_package(path.clone(), cx);
             return;
         }
-        if self.drop_wall_files(&paths.0, cx) {
+        if self.drop_export_files(&paths.0, cx) || self.drop_wall_files(&paths.0, cx) {
             return;
         }
         if !self.accept_quick_drop(&paths.0, cx) {
@@ -951,6 +986,9 @@ impl PlayerView {
             | "captureOpenDirectory"
             | "captureChooseDirectory"
             | "captureUseDownloads"
+            | "captureFps"
+            | "captureSource"
+            | "captureSubtitles"
             | "captureImageFormat"
             | "captureRecordingFormat"
             | "captureRecordingCodec"
@@ -1150,7 +1188,11 @@ impl PlayerView {
                 self.send("closeContext", Value::Null, cx);
                 self.toggle_topmost(window, cx);
             }
-            Some("closeWindow") => window.remove_window(),
+            Some("closeWindow") => {
+                if self.may_close_after_exports(window, cx) {
+                    window.remove_window();
+                }
+            }
             Some("mediaProperties") => {
                 self.send("closeContext", Value::Null, cx);
                 self.open_active_media_properties(cx);
@@ -1207,21 +1249,34 @@ impl PlayerView {
         .detach();
     }
 
+    fn controls_idle(&self) -> bool {
+        self.ui.hide_delay != 0
+            && self.last_activity.elapsed() >= Duration::from_secs(self.ui.hide_delay)
+    }
+
+    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_filmstrip(cx);
+        self.stage_press = None;
+        self.drag_origin = None;
+        self.over_controls = [false; 2];
+        self.pointer_exited = true;
+        self.last_pointer = None;
+        self.idle_task = None;
+        cx.notify();
+    }
+
     fn activity(&mut self, cx: &mut Context<Self>) {
-        self.click_hidden_at = None;
-        if self.last_activity.elapsed() >= CHROME_IDLE {
+        if self.hidden_by_click.take().is_some() || self.controls_idle() || !self.chrome_visible {
             cx.notify();
         }
         self.last_activity = Instant::now();
         self.arm_idle(cx);
     }
 
-    /// Hides the controls now, as [`CHROME_IDLE`] without activity would, after a click at `at`:
-    /// the next click, or a move farther than [`CLICK_HIDE_SLOP`] from it, shows them again.
-    pub(super) fn hide_chrome(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.click_hidden_at = Some(at);
-        let now = Instant::now();
-        self.last_activity = now.checked_sub(CHROME_IDLE).unwrap_or(now);
+    /// Hides the shown controls after a click at `at`, with their fade: the next click, or a
+    /// move farther than [`CLICK_HIDE_SLOP`] from it, shows them again.
+    pub(super) fn hide_by_click(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.hidden_by_click = Some(at);
         cx.notify();
     }
 
@@ -1236,23 +1291,24 @@ impl PlayerView {
         cx.defer(move |cx| {
             let _ = view.update(cx, |view, cx| {
                 if view.commands_sent == sent && view.chrome_visible {
-                    view.hide_chrome(at, cx);
+                    view.hide_by_click(at, cx);
                 }
             });
         });
     }
 
     fn arm_idle(&mut self, cx: &Context<Self>) {
-        if self.idle_task.is_some() {
+        if self.ui.hide_delay == 0 || self.idle_task.is_some() {
             return;
         }
         let executor = cx.background_executor().clone();
-        let mut remaining = CHROME_IDLE.saturating_sub(self.last_activity.elapsed());
+        let delay = Duration::from_secs(self.ui.hide_delay);
+        let mut remaining = delay.saturating_sub(self.last_activity.elapsed());
         self.idle_task = Some(cx.spawn(async move |view, cx| {
             loop {
                 executor.timer(remaining).await;
                 let result = view.update(cx, |view, cx| {
-                    let remaining = CHROME_IDLE.saturating_sub(view.last_activity.elapsed());
+                    let remaining = delay.saturating_sub(view.last_activity.elapsed());
                     if remaining.is_zero() {
                         view.idle_task = None;
                         cx.notify();
@@ -1361,7 +1417,11 @@ impl PlayerView {
         #[cfg(unix)]
         let (minimize, close) = (
             minimize.on_click(|_, window, _| window.minimize_window()),
-            close.on_click(|_, window, _| window.remove_window()),
+            close.on_click(cx.listener(|v, _, window, cx| {
+                if v.may_close_after_exports(window, cx) {
+                    window.remove_window();
+                }
+            })),
         );
         caption_strip(palette, 10.)
             .child(
@@ -1400,45 +1460,102 @@ impl PlayerView {
         } else {
             "media.doubleClickOpen"
         });
-        div().absolute().inset_0()
+        div()
+            .absolute()
+            .inset_0()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::pointer_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(|view, _, _, _| view.drag_origin = None))
-            .on_mouse_down(MouseButton::Middle, cx.listener(|view, _, window, cx| {
-                view.toggle_fullscreen(window, cx);
-            }))
-            .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, _, cx| {
-                view.send("context", json!({ "x": f32::from(event.position.x), "y": f32::from(event.position.y) }), cx);
-                view.activity(cx);
-            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::pointer_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::auxiliary_button))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::auxiliary_button))
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(Self::auxiliary_button),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(Self::auxiliary_button),
+            )
             .on_scroll(cx.listener(Self::wheel))
-            .when(self.ui.media.is_none(), |el| el.bg(palette.surface).flex().items_center().justify_center().child(
-                div().flex().flex_col().items_center().gap_2()
-                    .child(logo(palette.accent, (viewport * 0.105).clamp(84., 136.)))
-                    .child(div().text_size(px((viewport * 0.02).clamp(18., 26.)))
-                        .text_color(palette.muted)
-                        .font_weight(FontWeight::SEMIBOLD).child(open_label))))
-            .when_some(self.ui.media.as_ref().filter(|_| self.ui.audio_only), |el, media| {
-                let codec = self.ui.audio_codec.as_deref().unwrap_or("audio").to_uppercase();
-                let phase = if self.ui.duration > 0. {
-                    self.playback_clock.position(Instant::now(), self.ui.duration)
-                } else {
-                    self.playback_clock.position(Instant::now(), f64::INFINITY)
-                } / AUDIO_BAR_CYCLE;
-                let (_, current, total) = self.timeline();
-                el.bg(palette.surface).flex().items_center().justify_center().child(
-                    div().flex().flex_col().items_center().gap_3()
-                        .child(div().flex().items_center().gap_2().children(AUDIO_BAR_HEIGHTS.into_iter().enumerate().map(|(index, base)| {
-                            let height = if self.reduced_motion {
-                                base
-                            } else {
-                                let wave = ((phase - index as f64 * 0.12) * std::f64::consts::TAU).cos();
-                                base * (0.86 + wave as f32 * 0.14)
-                            };
-                            div().w(px(7.)).h(px(height)).rounded_full().bg(palette.accent_border)
-                        })))
-                        .child(div().font_weight(FontWeight::BOLD).text_size(px(22.)).child(media.name.clone()))
-                        .child(div().text_color(palette.muted).child(format!("{codec} · {current} / {total}"))))
+            .when(self.ui.media.is_none(), |el| {
+                el.bg(palette.surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(logo(palette.accent, (viewport * 0.105).clamp(84., 136.)))
+                            .child(
+                                div()
+                                    .text_size(px((viewport * 0.02).clamp(18., 26.)))
+                                    .text_color(palette.muted)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(open_label),
+                            ),
+                    )
             })
+            .when_some(
+                self.ui.media.as_ref().filter(|_| self.ui.audio_only),
+                |el, media| {
+                    let codec = self
+                        .ui
+                        .audio_codec
+                        .as_deref()
+                        .unwrap_or("audio")
+                        .to_uppercase();
+                    let phase = if self.ui.duration > 0. {
+                        self.playback_clock
+                            .position(Instant::now(), self.ui.duration)
+                    } else {
+                        self.playback_clock.position(Instant::now(), f64::INFINITY)
+                    } / AUDIO_BAR_CYCLE;
+                    let (_, current, total) = self.timeline();
+                    el.bg(palette.surface)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(div().flex().items_center().gap_2().children(
+                                    AUDIO_BAR_HEIGHTS.into_iter().enumerate().map(
+                                        |(index, base)| {
+                                            let height = if self.reduced_motion {
+                                                base
+                                            } else {
+                                                let wave = ((phase - index as f64 * 0.12)
+                                                    * std::f64::consts::TAU)
+                                                    .cos();
+                                                base * (0.86 + wave as f32 * 0.14)
+                                            };
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(height))
+                                                .rounded_full()
+                                                .bg(palette.accent_border)
+                                        },
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(22.))
+                                        .child(media.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(palette.muted)
+                                        .child(format!("{codec} · {current} / {total}")),
+                                ),
+                        )
+                },
+            )
     }
 }
 
@@ -1448,6 +1565,7 @@ impl Render for PlayerView {
             self.focus.focus(window, cx);
         }
         self.sync_playback_core(window, cx);
+        self.sync_playback_power(cx);
         let mini = self.mini_layout(window);
         if mini.is_none_or(|layout| layout.preview.is_none()) {
             self.mini.cancel_drag();
@@ -1488,18 +1606,40 @@ impl Render for PlayerView {
         {
             self.close_playback_control_popup();
         }
-        let pinned = modal || self.has_playback_control_popup() || self.seek_preview.is_some();
-        let hovered = !self.pointer_exited && window.is_window_hovered();
+        let pinned = modal
+            || self.has_playback_control_popup()
+            || self.seek_preview.is_some()
+            || self.slider_drag.is_some()
+            || self.volume_control.dragging();
+        // Some backends deliver the first move before the native hover change.
+        let hovered =
+            !self.pointer_exited && (window.is_window_hovered() || self.last_pointer.is_some());
         if hovered && !self.was_hovered {
             self.last_activity = Instant::now();
         }
         if !hovered {
             self.last_pointer = None;
         }
+        if !hovered || modal {
+            self.over_controls = [false; 2];
+        }
+        if window.is_fullscreen() {
+            self.over_controls[0] = false;
+        }
         self.was_hovered = hovered;
-        let idle = self.last_activity.elapsed() >= CHROME_IDLE;
-        let show_chrome = pinned || (hovered && !idle);
-        self.chrome_visible = show_chrome;
+        let idle = self.controls_idle();
+        let show_chrome = pinned
+            || (self.hidden_by_click.is_none()
+                && (self.ui.hide_delay == 0
+                    || (hovered
+                        && (!idle
+                            || self.over_controls.contains(&true)
+                            || self.volume_control.hovered()
+                            || self.filmstrip.is_some()))));
+        if self.chrome_visible != show_chrome {
+            self.transport_tick = None;
+            self.chrome_visible = show_chrome;
+        }
         let volume_allowed = show_chrome
             && hovered
             && self.ui.context.is_none()
@@ -1515,33 +1655,20 @@ impl Render for PlayerView {
         if hovered && !idle {
             self.arm_idle(cx);
         }
-        if hovered && idle && !pinned && self.platform.is_cursor_visible() {
+        if hovered && !show_chrome && self.platform.is_cursor_visible() {
             self.platform.hide_cursor_until_mouse_moves();
         }
-        let chrome = motion(
-            &mut self.chrome_motion,
-            self.clock,
-            show_chrome,
-            self.reduced_motion,
-            window,
+        let chrome = self.chrome_motion.sample(
+            chrome_transition(show_chrome, self.reduced_motion),
+            self.clock.elapsed(),
+            false,
         );
-        // The spring settles long after the fade looks done: frames stop once it is out of sight
-        // or fully shown.
-        let alpha = chrome.target().alpha();
-        let fading = chrome.is_animating()
-            && if show_chrome {
-                alpha < 0.99
-            } else {
-                alpha > 0.01
-            };
-        if fading && self.chrome_tick.is_none() {
-            self.chrome_tick = Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(CHROME_FRAME).await;
-                let _ = view.update(cx, |view, cx| {
-                    view.chrome_tick = None;
-                    cx.notify();
-                });
-            }));
+        if chrome.is_animating() {
+            window.request_animation_frame();
+        }
+        #[cfg(all(windows, test))]
+        {
+            self.chrome_alpha = chrome.target().alpha();
         }
         let panel = motion(
             &mut self.panel_motion,
@@ -1577,25 +1704,34 @@ impl Render for PlayerView {
                 // Invalidate the player itself even when the stage never saw a hover.
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx: &mut App| {
                     if phase == DispatchPhase::Capture {
-                        let _ = exit_view.update(cx, |view, cx| {
-                            view.dismiss_filmstrip(cx);
-                            view.pointer_exited = true;
-                            view.last_pointer = None;
-                            cx.notify();
-                        });
+                        let _ = exit_view.update(cx, |view, cx| view.pointer_left(cx));
                     }
                 });
                 window.on_mouse_event(
                     move |event: &MouseMoveEvent, phase, window, cx: &mut App| {
                         if phase == DispatchPhase::Capture {
                             let _ = view.update(cx, |view, cx| {
+                                // Captured and non-client moves can arrive after MouseExited.
+                                let size = window.viewport_size();
+                                let p = event.position;
+                                if event.pressed_button.is_none()
+                                    && (p.x < px(0.)
+                                        || p.y < px(0.)
+                                        || p.x >= size.width
+                                        || p.y >= size.height)
+                                {
+                                    if !view.pointer_exited {
+                                        view.pointer_left(cx);
+                                    }
+                                    return;
+                                }
                                 if std::mem::take(&mut view.pointer_exited) || !view.was_hovered {
                                     cx.notify();
                                 }
                                 if view.last_pointer != Some(event.position) {
                                     view.last_pointer = Some(event.position);
                                     // A nudge while clicking leaves controls a click hid hidden.
-                                    let nudged = view.click_hidden_at.is_some_and(|at| {
+                                    let nudged = view.hidden_by_click.is_some_and(|at| {
                                         let d = event.position - at;
                                         f32::from(d.x).hypot(f32::from(d.y)) < CLICK_HIDE_SLOP
                                     });
@@ -1611,8 +1747,10 @@ impl Render for PlayerView {
                         }
                     },
                 );
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx: &mut App| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx: &mut App| {
                     if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        #[cfg(windows)]
+                        input::track_leave_after_click(_window);
                         let _ = release_view.update(cx, |view, cx| {
                             view.drag_origin = None;
                             if view.finish_mini(event.position, cx) {
@@ -1755,39 +1893,62 @@ impl Render for PlayerView {
         }
 
         if chrome.is_mounted() {
-            if show_chrome
+            let update_time = show_chrome
                 && self.ui.advancing
                 && self.ui.duration > 0.
-                && self.seek_preview.is_none()
+                && self.seek_preview.is_none();
+            // DirectComposition can keep presenting video without another GPUI
+            // paint. Drive the fade through the last frame, even while paused.
+            let fade = cfg!(windows) && chrome.is_animating();
+            if (fade || update_time)
                 && window.visibility().is_visible()
                 && self.transport_tick.is_none()
             {
-                // The marker and time labels don't need a full layout on every
-                // monitor refresh. This timer never gates presentation or input.
                 self.transport_tick = Some(cx.spawn(async move |view, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(33))
+                        .timer(Duration::from_millis(if fade { 12 } else { 33 }))
                         .await;
                     let _ = view.update(cx, |view, cx| {
                         view.transport_tick = None;
-                        if view.chrome_visible && view.ui.advancing {
+                        if fade || (view.chrome_visible && view.ui.advancing) {
                             cx.notify();
                         }
                     });
                 }));
             }
             let target = chrome.target();
-            let controls = div()
-                .absolute()
-                .inset_0()
-                .opacity(target.alpha().clamp(0., 1.))
-                .when(!window.is_fullscreen(), |el| {
-                    el.child(self.titlebar(window, cx))
-                })
-                .when(!wall_open && (!expanded || self.ui.audio_only), |el| {
-                    el.child(self.transport(target.y_px(), volume_allowed, window, cx))
-                });
+            let controls =
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(target.alpha().clamp(0., 1.))
+                    .when(!window.is_fullscreen(), |el| {
+                        el.child(self.titlebar(window, cx).id("player-titlebar").on_hover(
+                            cx.listener(|view, over, _, cx| {
+                                view.over_controls[0] = *over;
+                                // A bar fading out after a click isn't the pointer coming or going.
+                                if view.hidden_by_click.is_none() {
+                                    view.activity(cx);
+                                }
+                            }),
+                        ))
+                    })
+                    .when(!wall_open && (!expanded || self.ui.audio_only), |el| {
+                        el.child(
+                            self.transport(target.y_px(), volume_allowed, window, cx)
+                                .id("player-transport")
+                                .on_hover(cx.listener(|view, over, _, cx| {
+                                    view.over_controls[1] = *over;
+                                    // A bar fading out after a click isn't the pointer coming or going.
+                                    if view.hidden_by_click.is_none() {
+                                        view.activity(cx);
+                                    }
+                                })),
+                        )
+                    });
             overlay = overlay.child(controls);
+        } else {
+            self.transport_tick = None;
         }
         if let Some(popup) = self.playback_control_popup(playback_popup_motion, window, cx) {
             overlay = overlay.child(popup);
@@ -1927,6 +2088,47 @@ fn system_reduced_motion() -> bool {
     }
     .is_ok();
     known && !animate.as_bool()
+}
+
+fn chrome_transition(present: bool, reduced: bool) -> Motion {
+    // Keep a short opacity fade without spatial movement on reduced-motion desktops.
+    let hidden = Target::default()
+        .y(if reduced { 0. } else { 8. })
+        .opacity(0.);
+    Motion::new(Target::default().opacity(1.))
+        .initial(hidden)
+        .exit(hidden)
+        .present(present)
+        .transition(Transition::Tween(
+            Duration::from_millis(if reduced { 120 } else { 180 }),
+            gpui_ce_motion::Easing::EaseInOut,
+        ))
+}
+
+#[test]
+fn chrome_fades_on_exit_and_can_reverse_before_unmounting() {
+    for reduced in [false, true] {
+        let mut state = MotionState::default();
+        let mut at = |ms, show| {
+            state.sample(
+                chrome_transition(show, reduced),
+                Duration::from_millis(ms),
+                false,
+            )
+        };
+        at(0, true);
+        assert_eq!(at(400, true).target().alpha(), 1.);
+        assert!(at(5000, false).is_animating());
+        let mid = at(5070, false).target();
+        assert!(mid.alpha() > 0. && mid.alpha() < 1.);
+        if reduced {
+            assert_eq!(mid.y_px(), 0.);
+        }
+        assert!((at(5070, true).target().alpha() - mid.alpha()).abs() < 0.001);
+        assert_eq!(at(5300, true).target().alpha(), 1.);
+        at(5400, false);
+        assert!(!at(5600, false).is_mounted());
+    }
 }
 
 fn motion(
