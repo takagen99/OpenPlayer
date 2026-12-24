@@ -1,3 +1,4 @@
+mod packages;
 use super::{PlayerView, playback_controls, settings::permission_label, updates::UpdateStatus};
 use crate::player::updates::DownloadProgress;
 use crate::{
@@ -32,16 +33,15 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) -> Arc<catalog::InstallProgress> {
         let tracker = Arc::new(catalog::InstallProgress::default());
-        let zh = crate::player::locale::resolve_language(&self.ui.language) == "zh-CN";
+        let language = crate::player::locale::resolve_language(&self.ui.language);
         let center = &mut self.plugins.center;
         let name = center
             .entries
             .iter()
             .map(|e| &e.manifest)
-            .chain(center.local.iter().map(|p| p.manifest()))
             .find(|m| m.id == id)
             .or_else(|| self.plugins.registry.as_ref()?.plugin(id))
-            .map(|m| m.name.get(zh))
+            .map(|m| m.name.for_locale(language))
             .unwrap_or(id)
             .to_owned();
         center.installation = Some(Installation {
@@ -69,6 +69,9 @@ impl PlayerView {
                             return false;
                         };
                         let (bytes, total) = active.bytes();
+                        if total == state.total && state.progress.received() == bytes {
+                            return true;
+                        }
                         if total != state.total {
                             state.total = total;
                             state.progress = DownloadProgress::new(total);
@@ -171,34 +174,47 @@ fn matches_listing(item: &Listing, tags: &[&str], query: &crate::player::search:
         return true;
     }
     let m = &item.manifest;
-    let mut terms = vec![
-        m.id.as_str(),
-        m.name.get(false),
-        m.name.get(true),
-        m.author.as_deref().unwrap_or(""),
-        &m.version,
-    ];
+    let mut terms = vec![m.id.as_str(), m.author.as_deref().unwrap_or(""), &m.version];
+    terms.extend(m.name.translations());
     if let Some(description) = &m.description {
-        terms.extend([description.get(false), description.get(true)]);
+        terms.extend(description.translations());
     }
     for action in &m.actions {
-        terms.extend([action.label.get(false), action.label.get(true)]);
+        terms.extend(action.label.translations());
     }
     for tool in &m.tools {
-        terms.extend([
-            tool.id.as_str(),
-            tool.description.get(false),
-            tool.description.get(true),
-        ]);
+        terms.push(&tool.id);
+        terms.extend(tool.description.translations());
     }
     terms.extend(m.provides.iter().map(|offer| offer.capability.as_str()));
     for tag in tags {
         let key = format!("search.{tag}");
-        terms.extend(["zh-CN", "en-US"].map(|lang| crate::player::locale::label(lang, &key)));
+        terms.extend(
+            crate::player::locale::LANGUAGES
+                .iter()
+                .map(|lang| crate::player::locale::label(lang, &key)),
+        );
     }
     let source = item.source();
     terms.push(&source);
     query.matches(&terms.join(" "))
+}
+
+#[test]
+fn catalog_search_includes_translated_names_actions_and_tags() {
+    use crate::player::search::Query;
+    let mut listing = Listing::example(
+        include_bytes!("../../../../../../../tools/plugin-cli/examples/inspector/manifest.json"),
+        &[],
+    )
+    .unwrap();
+    listing.manifest.name.ja = "検査".into();
+    listing.manifest.actions[0].label.fr = "Examiner".into();
+    let tag = crate::player::locale::label("de-DE", "search.tools");
+    assert!(!tag.is_empty());
+    let query = Query::new(&format!("検査 examiner {tag}"));
+    assert!(matches_listing(&listing, &["tools"], &query));
+    assert!(!matches_listing(&listing, &[], &query));
 }
 
 enum CatalogEvent {
@@ -212,10 +228,11 @@ pub(super) struct Center {
     installation: Option<Installation>,
     category: usize,
     show_sources: bool,
+    show_all_platforms: bool,
     pub(super) sources: Vec<String>,
     entries: Vec<Listing>,
     confirm: Option<String>,
-    local: Option<catalog::LocalPackage>,
+    local: packages::Queue,
     initialized: bool,
     fetching: bool,
     loading_source: String,
@@ -283,7 +300,7 @@ impl PlayerView {
                     if tx.send(CatalogEvent::Started(source.clone())).is_err() {
                         break;
                     }
-                    let result = catalog::discover(&source);
+                    let result = catalog::discover_all(&source);
                     if tx.send(CatalogEvent::Finished(result)).is_err() {
                         break;
                     }
@@ -354,38 +371,6 @@ impl PlayerView {
         })
         .detach();
     }
-    pub(in crate::player::player_view) fn preview_package(
-        &mut self,
-        path: std::path::PathBuf,
-        cx: &mut Context<Self>,
-    ) {
-        if self.plugins.busy {
-            return;
-        }
-        self.close_quick_open(cx);
-        self.send("openPlugins", Value::Null, cx);
-        self.plugins.studio.close_panel();
-        self.plugins.center.page = 0;
-        self.plugins.center.local = None;
-        self.plugins.message = None;
-        self.plugins.busy = true;
-        let read = cx
-            .background_executor()
-            .spawn(async move { catalog::LocalPackage::read(&path) });
-        cx.spawn(async move |owner, cx| {
-            let result = read.await;
-            let _ = owner.update(cx, |v, cx| {
-                v.plugins.busy = false;
-                match result {
-                    Ok(package) => v.plugins.center.local = Some(package),
-                    Err(e) => v.plugins.message = Some(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
     pub(in crate::player::player_view) fn center_command(
         &mut self,
         value: &Value,
@@ -402,8 +387,8 @@ impl PlayerView {
             state.confirm = None;
         }
         match op {
-            "cancelImport" => state.local = None,
             "sources" => state.show_sources = !state.show_sources,
+            "platforms" => state.show_all_platforms = !state.show_all_platforms,
             "category" => {
                 state.category = CATEGORIES
                     .iter()
@@ -472,9 +457,7 @@ impl PlayerView {
             "remove" if state.confirm.as_ref() != Some(&id) => {
                 state.confirm = Some(id);
             }
-            "remove" | "purge" | "import" | "install" | "rollback" | "all"
-                if !self.plugins.busy =>
-            {
+            "remove" | "purge" | "install" | "rollback" | "all" if !self.plugins.busy => {
                 if op == "purge"
                     && (state.confirm.as_ref() != Some(&id) || !can_purge(&registry, &id))
                 {
@@ -486,6 +469,7 @@ impl PlayerView {
                         .parse::<usize>()
                         .ok()
                         .and_then(|i| state.entries.get(i))
+                        .filter(|item| item.compatible())
                         .cloned()
                     else {
                         return;
@@ -511,30 +495,17 @@ impl PlayerView {
                     cx.notify();
                     return;
                 }
-                let local = if op == "import" {
-                    state.local.as_ref()
-                } else {
-                    None
-                };
                 if matches!(op, "remove" | "purge") && self.plugins.studio.id == id {
                     self.plugins.studio.revoke();
                     self.plugins.model_transfer = None;
                 }
-                let target = item
-                    .as_ref()
-                    .map(|i| &i.manifest)
-                    .or_else(|| local.map(|p| p.manifest()));
+                let target = item.as_ref().map(|i| &i.manifest);
                 let fresh = target.is_some_and(|m| registry.plugin(&m.id).is_none());
                 let target_id = target.map(|m| m.id.clone()).unwrap_or_default();
-                let progress = if matches!(op, "install" | "import" | "all") {
+                let progress = if matches!(op, "install" | "all") {
                     self.begin_install(&target_id, cx)
                 } else {
                     Arc::default()
-                };
-                let local = if op == "import" {
-                    self.plugins.center.local.take()
-                } else {
-                    None
                 };
                 let root = self.controller.plugin_directory();
                 let operation = op.to_owned();
@@ -554,12 +525,6 @@ impl PlayerView {
                                         super::models::purge(&root.with_file_name("speech"))?;
                                     }
                                 }
-                            }
-                            "import" => {
-                                let pkg = local.context("Missing package")?;
-                                let id = pkg.manifest().id.clone();
-                                registry.install_local(&root, pkg)?;
-                                return Ok(id);
                             }
                             "rollback" => registry.rollback(&root, &id)?,
                             "install" => {
@@ -660,46 +625,7 @@ impl PlayerView {
         {
             body = body.child(self.install_status(install));
         }
-        if let Some(pkg) = &state.local {
-            let m = pkg.manifest();
-            let perms = m
-                .permissions
-                .iter()
-                .map(|&perm| self.ui.label(permission_label(perm)).to_string())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .bg(p.strong)
-                    .rounded(px(10.))
-                    .child(format!(
-                        "{} · v{}",
-                        m.name.get(
-                            crate::player::locale::resolve_language(&self.ui.language) == "zh-CN"
-                        ),
-                        m.version
-                    ))
-                    .child(div().text_sm().text_color(p.muted).child(m.id.clone()))
-                    .child(div().text_sm().text_color(p.muted).child(compatibility(m)))
-                    .children(self.ai_tool_badge(m))
-                    .child(div().text_sm().child(perms))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child(tr("localWarning")),
-                    )
-                    .child(
-                        row()
-                            .child(b("import", "", tr("import"), true, true))
-                            .child(b("cancelImport", "", tr("cancelImport"), false, true)),
-                    ),
-            );
-        } else if state.page == 0 {
+        if state.page == 0 {
             body = body.child(
                 div()
                     .text_size(px(12.))
@@ -783,15 +709,23 @@ impl PlayerView {
                     )),
             )
             .child(
-                row().children(CATEGORIES.iter().enumerate().map(|(n, tag)| {
-                    b(
-                        "category",
-                        tag,
-                        self.ui.label(&format!("search.{tag}")).to_string(),
-                        n == state.category,
+                row()
+                    .child(b(
+                        "platforms",
+                        "",
+                        tr("showAllPlatforms"),
+                        state.show_all_platforms,
                         true,
-                    )
-                })),
+                    ))
+                    .children(CATEGORIES.iter().enumerate().map(|(n, tag)| {
+                        b(
+                            "category",
+                            tag,
+                            self.ui.label(&format!("search.{tag}")).to_string(),
+                            n == state.category,
+                            true,
+                        )
+                    })),
             )
             .when(state.show_sources, |d| {
                 d.child(
@@ -910,8 +844,12 @@ impl PlayerView {
                     .child(tr("versions")),
             );
         }
-        let zh = crate::player::locale::resolve_language(&self.ui.language) == "zh-CN";
+        let language = crate::player::locale::resolve_language(&self.ui.language);
         for (index, item) in state.entries.iter().enumerate() {
+            let compatible = item.compatible();
+            if !compatible && !state.show_all_platforms {
+                continue;
+            }
             let plugin = &item.manifest;
             let tags = categories(plugin);
             if (state.category != 0 && !tags.contains(&CATEGORIES[state.category]))
@@ -927,7 +865,15 @@ impl PlayerView {
                 .and_then(|r| r.plugin(&plugin.id));
             let upgrade = matches!(self.plugins.updates.get(&plugin.id),Some(UpdateStatus::Available(u)) if u.version == plugin.version)
                 && installed.is_some_and(|m| m.repository == plugin.repository);
-            let action = if upgrade {
+            let action = if !compatible {
+                b(
+                    "install",
+                    &index.to_string(),
+                    tr("unsupportedPlatform"),
+                    false,
+                    false,
+                )
+            } else if upgrade {
                 b(
                     "upgrade",
                     &plugin.id,
@@ -978,7 +924,7 @@ impl PlayerView {
                                     .flex_1()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(plugin.name.get(zh).to_string()),
+                                    .child(plugin.name.for_locale(language).to_string()),
                             )
                             .child(action),
                     )
@@ -998,6 +944,18 @@ impl PlayerView {
                         item.source(),
                         compatibility(plugin)
                     )))
+                    .when(!compatible, |el| {
+                        let note = if plugin.runtime == Some(Runtime::Native)
+                            || (plugin.runtime == Some(Runtime::Service)
+                                && plugin.platforms.is_empty())
+                        {
+                            tr("requiresWindows")
+                        } else {
+                            tr("supportedPlatforms")
+                                .replace("{platforms}", &plugin.platforms.join(", "))
+                        };
+                        el.child(div().text_color(p.accent).text_size(px(12.)).child(note))
+                    })
                     .child(row().children(self.ai_tool_badge(plugin)).children(
                         tags.iter().filter(|tag| **tag != "ai").map(|tag| {
                             div()
@@ -1011,7 +969,11 @@ impl PlayerView {
                         }),
                     ))
                     .when_some(plugin.description.as_ref(), |d, desc| {
-                        d.child(div().text_size(px(13.)).child(desc.get(zh).to_string()))
+                        d.child(
+                            div()
+                                .text_size(px(13.))
+                                .child(desc.for_locale(language).to_string()),
+                        )
                     })
                     .child(
                         div()
@@ -1096,7 +1058,7 @@ fn compatibility(m: &PluginManifest) -> String {
     let engine = match m.runtime {
         Some(Runtime::Wasm) => "Wasm",
         Some(Runtime::Native) => "Native · Win64",
-        Some(Runtime::Service) => "Service · Win64",
+        Some(Runtime::Service) => "Service",
         None if m.api_version == 3 => "API 3",
         None => "API 2",
     };

@@ -1,7 +1,9 @@
 use super::{store::*, *};
 use crate::player::search::{Query, SearchIndex};
 use openplayer_catalog::{Card, cards};
-use openplayer_plugin_sdk::{CatalogItem as Item, CatalogPage, CatalogQuery, Section};
+use openplayer_plugin_sdk::{
+    CatalogItem as Item, CatalogPage, CatalogQuery, Section, catalog_shelf,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl Record {
@@ -58,8 +60,10 @@ impl Record {
             },
             description: if hidden {
                 String::new()
+            } else if detail {
+                overview(self.summary())
             } else {
-                clean(self.summary(), if detail { 1800 } else { 240 })
+                clean(self.summary(), 240)
             },
             position: self.position,
             duration: self
@@ -258,8 +262,7 @@ impl Index {
         Ok(ids)
     }
 
-    pub fn page(&self, q: &CatalogQuery, zh: bool) -> Result<CatalogPage> {
-        let t = |cn, en| if zh { cn } else { en };
+    pub fn page(&self, q: &CatalogQuery, lang: &'static str) -> Result<CatalogPage> {
         let reveal = q.reveal
             || self
                 .config
@@ -282,7 +285,7 @@ impl Index {
                 .collect(),
             ..Default::default()
         };
-        let unit = t("集", "episodes");
+        let unit = crate::player::locale::label(lang, "library.episodes");
         let mut counts = BTreeMap::<_, u32>::new();
         for source in self
             .config
@@ -306,7 +309,7 @@ impl Index {
                         } else {
                             &s.protocol
                         },
-                        t("已索引", "Indexed"),
+                        crate::player::locale::label(lang, "library.indexed"),
                         count,
                         s.status
                     ),
@@ -384,19 +387,19 @@ impl Index {
                 .take(8)
                 .map(|row| self.card(row, &groups, reveal, unit))
                 .collect();
-            let label = if related.is_empty() {
+            let shelf = if related.is_empty() {
                 related.extend(
                     candidates
                         .into_iter()
                         .take(8)
                         .map(|row| self.card(row, &groups, reveal, unit)),
                 );
-                t("来自同一媒体库", "From the same library")
+                catalog_shelf::SAME_LIBRARY
             } else {
-                t("相关影片", "Related")
+                catalog_shelf::RELATED
             };
             if !related.is_empty() {
-                page.shelves.push((label.into(), related));
+                page.shelves.push((shelf.into(), related));
             }
             if feature.title.is_empty() {
                 feature.title = item.name.clone();
@@ -468,7 +471,11 @@ impl Index {
                             .map(|r| self.display(r, reveal, false))
                             .unwrap_or_default();
                         item.title = clean(&title, 256);
-                        item.subtitle = format!("{} {}", ids.len(), t("部", "items"));
+                        item.subtitle = format!(
+                            "{} {}",
+                            ids.len(),
+                            crate::player::locale::label(lang, "library.items")
+                        );
                         item.id = id;
                         item.folder = true;
                         item
@@ -483,7 +490,7 @@ impl Index {
                 if !groups.is_empty() {
                     groups.truncate(10);
                     page.shelves
-                        .push((t("我的合集", "Collections").into(), groups));
+                        .push((catalog_shelf::COLLECTIONS.into(), groups));
                 }
             }
         }
@@ -498,9 +505,9 @@ impl Index {
             page.feature = feature.map(|r| self.display(r, reveal, true));
             let mut recent = rows.clone();
             let groups = group_series(&mut recent);
-            for (label, selection) in [
+            for (shelf, selection) in [
                 (
-                    t("继续观看", "Continue watching"),
+                    catalog_shelf::CONTINUE,
                     playing
                         .into_iter()
                         .take(10)
@@ -508,7 +515,7 @@ impl Index {
                         .collect::<Vec<_>>(),
                 ),
                 (
-                    t("最近添加", "Recently added"),
+                    catalog_shelf::RECENT,
                     recent
                         .iter()
                         .take(12)
@@ -516,7 +523,7 @@ impl Index {
                         .collect(),
                 ),
                 (
-                    t("最近更新的剧集", "New episodes"),
+                    catalog_shelf::NEW_EPISODES,
                     recent
                         .iter()
                         .filter(|r| r.meta.episode.is_some() || r.meta.absolute_episode.is_some())
@@ -525,7 +532,7 @@ impl Index {
                         .collect(),
                 ),
                 (
-                    t("我的收藏", "Favorites"),
+                    catalog_shelf::FAVORITES,
                     rows.iter()
                         .copied()
                         .filter(|r| r.favorite)
@@ -535,7 +542,7 @@ impl Index {
                 ),
             ] {
                 if !selection.is_empty() {
-                    page.shelves.push((label.into(), selection));
+                    page.shelves.push((shelf.into(), selection));
                 }
             }
             page.total = rows.len() as u32;

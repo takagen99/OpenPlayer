@@ -308,6 +308,7 @@ impl PlayerView {
         let Some(registry) = self.plugins.registry.as_ref() else {
             return vec![];
         };
+        let language = crate::player::locale::resolve_language(&self.ui.language);
         registry
             .plugins()
             .filter_map(|m| {
@@ -318,7 +319,7 @@ impl PlayerView {
                 Some((
                     m.id.clone(),
                     key.to_string(),
-                    m.name.get(self.ui.language == "zh-CN").to_owned(),
+                    m.name.for_locale(language).to_owned(),
                 ))
             })
             .collect()
@@ -421,6 +422,11 @@ impl PlayerView {
         let arg = &value[1];
         match value[0].as_str().unwrap_or_default() {
             "enable" => policy.enabled = !policy.enabled,
+            "recheck" => {
+                self.update_clients("status", None, cx);
+                cx.notify();
+                return;
+            }
             "install" | "remove" => {
                 let client = arg
                     .as_u64()

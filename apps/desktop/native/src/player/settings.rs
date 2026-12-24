@@ -21,7 +21,10 @@ use super::{
     player_view::{EditTarget, PlayerView},
     theme::{Palette, icon, logo, parse},
     toolbar::NativePlaybackControl,
-    widgets::{command, heading, icon_button, item_id, row, slider, text_button, tooltip},
+    widgets::{
+        command, heading, icon_button, item_id, row, slider, text_button, text_button_content,
+        tooltip,
+    },
     window_layout::COMPACT_WIDTH,
 };
 
@@ -32,6 +35,11 @@ pub(super) struct SearchJump {
 }
 
 impl PlayerView {
+    fn display_label(&self, key: &str) -> gpui::AnyElement {
+        self.language_reveal
+            .display(self.ui.label(key), self.palette.accent)
+    }
+
     fn search_anchor(&self, key: &str) -> Option<gpui::ScrollAnchor> {
         self.search_jump
             .as_ref()
@@ -136,6 +144,7 @@ impl PlayerView {
                     "version",
                     "license",
                     "repository",
+                    "contributors",
                     "releases",
                     "checkForUpdates",
                 ],
@@ -291,7 +300,7 @@ impl PlayerView {
                 "automation" => self.plan_settings(cx),
                 "ai" => self.ai_settings(cx),
                 "about" => self.about(cx),
-                _ => self.appearance(cx),
+                _ => self.appearance(window, cx),
             }
         };
         let pane = div().id(SharedString::from(format!(
@@ -355,9 +364,9 @@ impl PlayerView {
                                 .justify_between()
                                 .p_2()
                                 .child(command(
-                                    text_button(
+                                    text_button_content(
                                         "picture-back",
-                                        ui.label("settings.title"),
+                                        self.display_label("settings.title"),
                                         palette,
                                         false,
                                     ),
@@ -431,7 +440,7 @@ impl PlayerView {
                                         div()
                                             .text_size(px(23.))
                                             .font_weight(FontWeight::BOLD)
-                                            .child(ui.label("settings.title")),
+                                            .child(self.display_label("settings.title")),
                                     ),
                             )
                             .child(
@@ -498,7 +507,9 @@ impl PlayerView {
                                                     )
                                                 })
                                                 .child(div().flex_1().min_w_0().child(
-                                                    ui.label(&format!("settings.nav.{id}")),
+                                                    self.display_label(&format!(
+                                                        "settings.nav.{id}"
+                                                    )),
                                                 )),
                                             "settingsSection",
                                             json!(id),
@@ -588,7 +599,7 @@ impl PlayerView {
             )
     }
 
-    fn appearance(&self, cx: &Context<Self>) -> Div {
+    fn appearance(&self, window: &Window, cx: &Context<Self>) -> Div {
         let ui = &self.ui;
         let palette = self.palette;
         let themes = div()
@@ -659,6 +670,7 @@ impl PlayerView {
             }));
         let languages = div()
             .flex()
+            .flex_wrap()
             .gap_2()
             .children(ui.languages.iter().map(|language| {
                 command(
@@ -683,7 +695,10 @@ impl PlayerView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(heading(ui.label("settings.appearance.title"), palette))
+                    .child(heading(
+                        self.display_label("settings.appearance.title"),
+                        palette,
+                    ))
                     .child(self.setting_button(
                         "appearance-reset",
                         "common.reset",
@@ -706,40 +721,47 @@ impl PlayerView {
                         self.search_anchor("settings.appearance.accent")
                             .or_else(|| self.search_anchor("settings.appearance.freePick")),
                     )
-                    .child(heading(ui.label("settings.appearance.accent"), palette))
+                    .child(heading(
+                        self.display_label("settings.appearance.accent"),
+                        palette,
+                    ))
                     .child(accents)
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(self.draft_field(
-                                EditTarget::Accent,
-                                ui.label("settings.appearance.freePick"),
-                                ui.accent_override.as_deref().unwrap_or(""),
-                                cx,
-                            ))
+                            .child(self.player_field(EditTarget::Accent, window, cx))
                             .child(
-                                text_button(
+                                text_button_content(
                                     "apply-accent",
-                                    ui.label("common.choose"),
+                                    self.display_label("common.choose"),
                                     palette,
                                     false,
                                 )
                                 .cursor_pointer()
                                 .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        if matches!(view.edit, Some((EditTarget::Accent, _))) {
-                                            view.commit_edit(cx);
-                                        }
+                                    |view, _, window, cx| {
+                                        view.commit_field(EditTarget::Accent, window, cx);
                                     },
                                 )),
                             ),
-                    ),
+                    )
+                    .when(self.invalid_accent(cx), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.danger)
+                                .child(self.display_label("settings.appearance.invalidAccent")),
+                        )
+                    }),
             )
             .child(
                 card(palette)
-                    .child(heading(ui.label("settings.appearance.chrome"), palette))
+                    .child(heading(
+                        self.display_label("settings.appearance.chrome"),
+                        palette,
+                    ))
                     .child(self.opacity_setting("titlebarOpacity", ui.titlebar_opacity, cx))
                     .child(self.opacity_setting("transportOpacity", ui.transport_opacity, cx)),
             )
@@ -747,11 +769,14 @@ impl PlayerView {
                 card(palette)
                     .id("find-language")
                     .anchor_scroll(self.search_anchor("settings.appearance.language"))
-                    .child(heading(ui.label("settings.appearance.language"), palette))
+                    .child(heading(
+                        self.display_label("settings.appearance.language"),
+                        palette,
+                    ))
                     .child(
                         div()
                             .text_color(palette.muted)
-                            .child(ui.label("settings.appearance.languageDescription")),
+                            .child(self.display_label("settings.appearance.languageDescription")),
                     )
                     .child(languages),
             )
@@ -770,7 +795,7 @@ impl PlayerView {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().child(self.ui.label(&format!("settings.appearance.{key}"))))
+            .child(div().child(self.display_label(&format!("settings.appearance.{key}"))))
             .child(
                 div()
                     .flex()
@@ -1048,7 +1073,7 @@ impl PlayerView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(heading(ui.label("settings.about.title"), palette))
+            .child(heading(self.display_label("settings.about.title"), palette))
             .child(
                 card(palette)
                     .flex_row()
@@ -1123,6 +1148,23 @@ impl PlayerView {
                     div()
                         .flex()
                         .gap_2()
+                        .flex_wrap()
+                        .child(self.setting_button(
+                            "contributors-link",
+                            "settings.about.contributors",
+                            "externalUrl",
+                            json!(version.contributors_url),
+                            true,
+                            cx,
+                        ))
+                        .child(self.setting_button(
+                            "license-link",
+                            "settings.about.viewLicense",
+                            "externalUrl",
+                            json!(version.license_url),
+                            true,
+                            cx,
+                        ))
                         .child(self.setting_button(
                             "repo-link",
                             "settings.about.repository",
@@ -1282,7 +1324,7 @@ impl PlayerView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         command(
-            text_button(id, self.ui.label(label), self.palette, false),
+            text_button_content(id, self.display_label(label), self.palette, false),
             intent,
             value,
             enabled,

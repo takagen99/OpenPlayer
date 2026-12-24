@@ -34,12 +34,24 @@ impl InstallProgress {
     }
 }
 
-/// Validated package, held in memory between preview and approval.
+/// Validated local package. Only the reviewed bytes may be installed.
 pub struct LocalPackage {
     pub(crate) manifest: PluginManifest,
     pub(crate) module: Option<Vec<u8>>,
     pub(crate) skill: Option<String>,
 }
+// Pretty printing a valid multilingual manifest can expand it past the
+// reader's limit. Keep the review identity independent of disk formatting.
+fn manifest_bytes(manifest: &PluginManifest) -> Result<Vec<u8>> {
+    manifest.validate().map_err(anyhow::Error::msg)?;
+    let bytes = serde_json::to_vec(manifest)?;
+    ensure!(
+        bytes.len() <= MAX_MANIFEST,
+        "Plugin manifest exceeds the package size limit"
+    );
+    Ok(bytes)
+}
+
 impl LocalPackage {
     /// Read the single declared guide for a trusted local build.
     pub fn read_guide(root: &Path, manifest: &PluginManifest) -> Result<Option<String>> {
@@ -56,13 +68,7 @@ impl LocalPackage {
         let mut zip = zip::ZipWriter::new(staged.as_file_mut());
         let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("plugin.opplugin.json", opts)?;
-        zip.write_all(
-            files
-                .manifest
-                .to_json()
-                .map_err(anyhow::Error::msg)?
-                .as_bytes(),
-        )?;
+        zip.write_all(&manifest_bytes(&files.manifest)?)?;
         if let (Some(runtime), Some(module)) = (files.manifest.runtime, files.module) {
             zip.start_file(format!("plugin.{}", runtime.extension()), opts)?;
             zip.write_all(&module)?;
@@ -75,6 +81,17 @@ impl LocalPackage {
         Self::read(staged.path())?;
         staged.persist_noclobber(destination)?;
         Ok(())
+    }
+
+    /// Retain the manifest and content identity instead of every decoded
+    /// module when a user drops several packages at once.
+    pub fn review(&self) -> Result<String> {
+        crate::Package::identity(
+            &self.manifest,
+            self.module.as_deref(),
+            self.skill.as_deref(),
+        )
+        .map_err(anyhow::Error::msg)
     }
 
     pub fn manifest(&self) -> &PluginManifest {
@@ -91,6 +108,14 @@ impl LocalPackage {
             (1..=3).contains(&zip.len()),
             "Expected a manifest and optional module and guide"
         );
+        let service_target = zip.file_names().find_map(|name| match name.ok()?.as_ref() {
+            "plugin.exe" => Some("windows-x64"),
+            "plugin.macos-arm64" => Some("macos-arm64"),
+            "plugin.macos-x64" => Some("macos-x64"),
+            "plugin.linux-arm64" => Some("linux-arm64"),
+            "plugin.linux-x64" => Some("linux-x64"),
+            _ => None,
+        });
         let mut read = |name: &str, limit: usize| -> Result<Vec<u8>> {
             let item = zip.by_name(name)?;
             ensure!(
@@ -106,10 +131,15 @@ impl LocalPackage {
             .map_err(anyhow::Error::msg)?;
         crate::views::check_host(&m).map_err(anyhow::Error::msg)?;
         let module = if let Some(runtime) = m.runtime {
-            ensure!(
-                cfg!(all(windows, target_arch = "x86_64")) || runtime == Runtime::Wasm,
-                "This runtime requires Windows x64"
-            );
+            // Sideloaded archives contain only one variant of a shared manifest.
+            if runtime == Runtime::Service
+                && let Some(target) = service_target
+            {
+                ensure!(
+                    target == current_platform(),
+                    "Supported platforms: {target}"
+                );
+            }
             let data = read(
                 &format!("plugin.{}", runtime.extension()),
                 crate::module_limit(m.runtime),
@@ -164,7 +194,23 @@ pub fn source_name(value: &str) -> Result<String> {
 pub(super) fn verified(asset: &ReleaseAsset) -> bool {
     asset.file.digest.is_some() || asset.checksum.is_some()
 }
+pub fn current_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "windows-x64",
+        ("windows", "aarch64") => "windows-arm64",
+        ("macos", "x86_64") => "macos-x64",
+        ("macos", "aarch64") => "macos-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        _ => "unknown",
+    }
+}
+
 impl Listing {
+    pub fn compatible(&self) -> bool {
+        self.manifest.supports_platform(current_platform())
+    }
+
     pub fn example(bytes: &'static [u8], wasm: &'static [u8]) -> Result<Self> {
         let manifest = PluginManifest::from_json(bytes).map_err(anyhow::Error::msg)?;
         ensure!(
@@ -210,6 +256,15 @@ mod index;
 
 /// Use one snapshot where available. Older sources can still publish individual releases.
 pub fn discover(source: &str) -> Result<Vec<Listing>> {
+    Ok(discover_all(source)?
+        .into_iter()
+        .filter(Listing::compatible)
+        .collect())
+}
+
+/// Include platform-incompatible listings for the optional Discover filter.
+/// These entries are still blocked before downloads, installation and loading.
+pub fn discover_all(source: &str) -> Result<Vec<Listing>> {
     let source = source_name(source)?;
     let client = github_release_client()?;
     if let Some(items) = index::fetch(&client, &source)? {
@@ -234,6 +289,7 @@ pub fn discover(source: &str) -> Result<Vec<Listing>> {
         std::cmp::Reverse(Version::parse(r.tag_name.trim_start_matches('v')).ok())
     });
     let mut visited = BTreeSet::new();
+    let mut unavailable = std::collections::BTreeMap::new();
     let mut failed = None;
     let mut count = 0;
     for release in releases {
@@ -270,11 +326,7 @@ pub fn discover(source: &str) -> Result<Vec<Listing>> {
                 )?;
                 let manifest = PluginManifest::from_json(&bytes).map_err(anyhow::Error::msg)?;
                 // An older release may still be compatible with this host or platform.
-                if crate::views::check_host(&manifest).is_err()
-                    || manifest.runtime.is_some_and(|runtime| {
-                        runtime != Runtime::Wasm && !cfg!(all(windows, target_arch = "x86_64"))
-                    })
-                {
+                if crate::views::check_version(&manifest).is_err() {
                     return Ok(None);
                 }
                 ensure!(
@@ -291,7 +343,21 @@ pub fn discover(source: &str) -> Result<Vec<Listing>> {
                     Some(
                         release
                             .asset(
-                                &format!("{stem}.{}", runtime.extension()),
+                                &format!(
+                                    "{stem}.{}",
+                                    if runtime == Runtime::Service
+                                        && !manifest.supports_platform(current_platform())
+                                    {
+                                        manifest
+                                            .platforms
+                                            .first()
+                                            .map(String::as_str)
+                                            .filter(|target| *target != "windows-x64")
+                                            .unwrap_or("exe")
+                                    } else {
+                                        runtime.extension()
+                                    }
+                                ),
                                 crate::module_limit(Some(runtime)),
                             )
                             .filter(verified)
@@ -310,7 +376,12 @@ pub fn discover(source: &str) -> Result<Vec<Listing>> {
             })();
             match result {
                 Ok(None) => continue,
+                Ok(Some(item)) if !item.compatible() => {
+                    unavailable.entry(file.name.clone()).or_insert(item);
+                    continue;
+                }
                 Ok(Some(item)) => {
+                    unavailable.remove(&file.name);
                     entries.push(item);
                 }
                 Err(error) => failed = Some(error.context(file.name.clone())),
@@ -322,6 +393,7 @@ pub fn discover(source: &str) -> Result<Vec<Listing>> {
     if let Some(error) = failed {
         return Err(error);
     }
+    entries.extend(unavailable.into_values());
     Ok(entries)
 }
 
@@ -379,10 +451,19 @@ impl PluginRegistry {
     ) -> Result<()> {
         let m = &item.manifest;
         m.validate().map_err(anyhow::Error::msg)?;
+        crate::views::check_host(m).map_err(anyhow::Error::msg)?;
         progress.begin(item.module.as_ref(), item.skill.as_ref());
         let skill = download_skill(m, &item.tag, item.skill.as_ref(), progress)?;
         self.install_files(directory, m, item.download(progress)?, skill)
     }
+    pub fn check_local_update(&self, candidate: &PluginManifest) -> Result<()> {
+        crate::views::check_host(candidate).map_err(anyhow::Error::msg)?;
+        if let Some(current) = self.plugin(&candidate.id) {
+            verify_manifest(current, candidate)?;
+        }
+        Ok(())
+    }
+
     pub fn install_local(&self, directory: &Path, package: LocalPackage) -> Result<()> {
         let LocalPackage {
             manifest,
@@ -422,6 +503,7 @@ impl PluginRegistry {
             current.files.len() < crate::MAX_USER_PACKAGES,
             "Plugin limit reached"
         );
+        let manifest = manifest_bytes(m)?;
         let folder = directory.join(format!("package-{}", m.id));
         fs::create_dir(&folder).context("Plugin directory already exists")?;
         let result = (|| -> Result<()> {
@@ -436,10 +518,7 @@ impl PluginRegistry {
                     &bytes,
                 )?;
             }
-            atomic_replace(
-                &folder.join("plugin.opplugin.json"),
-                m.to_json().map_err(anyhow::Error::msg)?.as_bytes(),
-            )?;
+            atomic_replace(&folder.join("plugin.opplugin.json"), &manifest)?;
             Ok(())
         })();
         if result.is_err() {
@@ -548,6 +627,49 @@ mod tests {
     }
 
     #[test]
+    fn multilingual_manifest_survives_pack_install_and_reload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let fixture = include_bytes!("../../tests/fixtures/api2/capture-tools.opplugin.json");
+        let mut manifest = PluginManifest::from_json(fixture).map_err(anyhow::Error::msg)?;
+        let source = root.path().join("localized.opplugin.json");
+        let archive = root.path().join("localized.opplugin");
+        let installed = root.path().join("installed");
+        fs::create_dir(&installed)?;
+        let label = "x".repeat(198);
+        let translated = crate::LocalizedText {
+            en: label.clone(),
+            zh_cn: label.clone(),
+            zh_hant: label.clone(),
+            ja: label.clone(),
+            ko: label.clone(),
+            es: label.clone(),
+            pt_br: label.clone(),
+            fr: label.clone(),
+            de: label,
+        };
+        while manifest.actions.len() < 32 {
+            let mut action = manifest.actions[0].clone();
+            action.id = format!("action-{}", manifest.actions.len());
+            manifest.actions.push(action);
+        }
+        for action in &mut manifest.actions {
+            action.label = translated.clone();
+        }
+        let compact = serde_json::to_vec(&manifest)?;
+        assert!(compact.len() <= MAX_MANIFEST, "{}", compact.len());
+        assert!(manifest.to_json().unwrap().len() > MAX_MANIFEST);
+        fs::write(&source, compact)?;
+        LocalPackage::pack(&source, &archive)?;
+        let package = LocalPackage::read(&archive)?;
+        let reviewed = package.review()?;
+        PluginRegistry::load(&installed, &[]).install_local(&installed, package)?;
+        let reloaded = PluginRegistry::load(&installed, &[]);
+        assert!(reloaded.diagnostics().is_empty());
+        assert_eq!(reloaded.approval_key(&manifest.id), Some(reviewed.as_str()));
+        Ok(())
+    }
+
+    #[test]
     fn local_package_requires_exact_entries_and_newer_version() -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("test.opplugin");
@@ -566,17 +688,39 @@ mod tests {
         };
         let path = root.path().join("plugins");
         fs::create_dir(&path)?;
+        m.platforms = vec![other_platform().into()];
+        assert!(
+            pack(&m, false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(other_platform())
+        );
+        m.platforms.clear();
         assert!(pack(&m, true).is_err());
-        PluginRegistry::load(&path, &[]).install_local(&path, pack(&m, false)?)?;
+        let package = pack(&m, false)?;
+        let reviewed = package.review()?;
+        PluginRegistry::load(&path, &[]).install_local(&path, package)?;
         let current = PluginRegistry::load(&path, &[]);
+        assert_eq!(current.approval_key(&m.id), Some(reviewed.as_str()));
         assert!(current.install_local(&path, pack(&m, false)?).is_err());
         m.version = "2.9.0".into();
-        current.install_local(&path, pack(&m, false)?)?;
+        let replacement = pack(&m, false)?;
+        assert_ne!(reviewed, replacement.review()?);
+        current.install_local(&path, replacement)?;
         let next = PluginRegistry::load(&path, &[]);
         assert_eq!(next.plugin(&m.id).unwrap().version, "2.9.0");
         assert_ne!(next.approval_key(&m.id), current.approval_key(&m.id));
         Ok(())
     }
+    fn other_platform() -> &'static str {
+        if current_platform() == "macos-arm64" {
+            "windows-x64"
+        } else {
+            "macos-arm64"
+        }
+    }
+
     #[test]
     fn catalog_upgrades_are_bound_to_source_version_and_previous_approval() -> Result<()> {
         let bytes = include_bytes!("../../tests/fixtures/api2/capture-tools.opplugin.json");
@@ -595,6 +739,29 @@ mod tests {
         item.manifest.version = "2.9.0".into();
         assert!(registry.catalog_update(&item).is_none());
         item.tag = "v2.9.0".into();
+        item.manifest.platforms = vec![other_platform().into()];
+        assert!(!item.compatible());
+        assert!(registry.catalog_update(&item).is_none());
+        let empty = tempfile::tempdir()?;
+        let fresh = PluginRegistry::load(empty.path(), &[]);
+        assert!(
+            fresh
+                .install(empty.path(), &item)
+                .unwrap_err()
+                .to_string()
+                .contains(other_platform())
+        );
+        assert_eq!(empty.path().read_dir()?.count(), 0);
+        fs::write(
+            empty.path().join("unsupported.opplugin.json"),
+            item.manifest.to_json().unwrap(),
+        )?;
+        assert!(
+            PluginRegistry::load(empty.path(), &[])
+                .plugin(&item.manifest.id)
+                .is_none()
+        );
+        item.manifest.platforms.clear();
         let update = registry.catalog_update(&item).context("expected update")?;
         item.manifest.repository.as_mut().unwrap().owner = "Other".into();
         assert!(registry.catalog_update(&item).is_none());

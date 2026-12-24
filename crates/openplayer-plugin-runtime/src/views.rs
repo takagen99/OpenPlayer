@@ -61,6 +61,25 @@ impl PluginRegistry {
 }
 
 pub(super) fn check_host(manifest: &PluginManifest) -> Result<bool, String> {
+    check_version(manifest)?;
+    if !manifest.supports_platform(crate::catalog::current_platform()) {
+        return Err(
+            if manifest.runtime == Some(Runtime::Native)
+                || (manifest.runtime == Some(Runtime::Service) && manifest.platforms.is_empty())
+            {
+                "This runtime requires Windows x64".into()
+            } else {
+                format!("Supported platforms: {}", manifest.platforms.join(", "))
+            },
+        );
+    }
+    Ok(manifest
+        .actions
+        .iter()
+        .any(|a| matches!(a.command, HostAction::OpenView { .. })))
+}
+
+pub(super) fn check_version(manifest: &PluginManifest) -> Result<(), String> {
     let minimum = PluginRegistry::minimum_host_version(manifest)?;
     if minimum
         .cmp_precedence(&semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap())
@@ -68,10 +87,7 @@ pub(super) fn check_host(manifest: &PluginManifest) -> Result<bool, String> {
     {
         return Err(format!("requires OpenPlayer {minimum} or newer"));
     }
-    Ok(manifest
-        .actions
-        .iter()
-        .any(|a| matches!(a.command, HostAction::OpenView { .. })))
+    Ok(())
 }
 
 pub(super) fn check_exports(module: &Module) -> Result<(), String> {
@@ -218,7 +234,7 @@ impl PluginRegistry {
         provider: &str,
         provider_approval: &str,
         request: &CapabilityRequest,
-        chinese: bool,
+        language: &str,
     ) -> Result<ToolResult> {
         ensure!(
             self.supports_local_capability(caller, provider, &request.capability),
@@ -244,7 +260,8 @@ impl PluginRegistry {
             provider,
             provider_approval,
             ViewRequest {
-                chinese,
+                chinese: matches!(language, "zh-CN" | "zh-Hant"),
+                locale: Some(language.into()),
                 action: tool.action.clone(),
                 event: ViewEvent::Tool { request: call },
                 ..Default::default()
@@ -295,6 +312,13 @@ impl PluginRegistry {
                 _ => None,
             })
             .context("unknown view")?;
+        if !view.localized {
+            ensure!(
+                !matches!(request.event, ViewEvent::LanguageChanged),
+                "language refresh not subscribed"
+            );
+            request.locale = None;
+        }
         if let ViewEvent::BrowserOpen { path, folder } = &request.event {
             use openplayer_plugin_sdk::PanelSlot;
             let slot = if *folder {
@@ -355,6 +379,18 @@ impl PluginRegistry {
                 response.save.is_none()
                     || matches!(result, openplayer_plugin_sdk::ToolResult::Succeeded { .. }),
                 "cannot save a failed or pending tool"
+            );
+        }
+        if response
+            .components
+            .iter()
+            .any(openplayer_plugin_sdk::Component::requires_host_35)
+        {
+            ensure!(
+                manifest.api_version == openplayer_plugin_sdk::API_VERSION_3
+                    && semver::Version::parse(&view.minimum_host_version)?
+                        >= semver::Version::new(3, 5, 0),
+                "form and navigation components require API 3 and a 3.5 view"
             );
         }
         if response
@@ -437,7 +473,7 @@ mod tests {
         let a = registry.approval_key(caller).unwrap();
         let b = registry.approval_key(provider).unwrap();
         let dispatch = |a, b, req: &CapabilityRequest| {
-            registry.dispatch_local_capability(caller, a, provider, b, req, false)
+            registry.dispatch_local_capability(caller, a, provider, b, req, "en-US")
         };
         assert!(
             dispatch("revoked", b, &request)

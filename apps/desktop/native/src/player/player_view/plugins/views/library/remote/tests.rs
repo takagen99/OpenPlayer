@@ -93,8 +93,8 @@ fn direct_play_respects_account_directory_and_private_mode() -> Result<()> {
     let store = Store::get(&temp.path().join("plugins"), "direct");
     let (a, fixture) = add_account(&store, "first")?;
     let (b, _) = add_account(&store, "second")?;
-    let root = store.navigation(&a, fixture.list("", 0, 1)?, false)?;
-    let page = store.navigation(&a, fixture.list("library-internal", 1, 1)?, false)?;
+    let root = store.navigation(&a, fixture.list("", 0, 1)?, "en-US")?;
+    let page = store.navigation(&a, fixture.list("library-internal", 1, 1)?, "en-US")?;
     let token = &page.items[0].id;
     assert!(
         store
@@ -170,7 +170,7 @@ fn opaque_navigation_incremental_refresh_and_removal_are_account_scoped() -> Res
             },
             ..Default::default()
         };
-        let result = handle(&scan, &request, None, false)?;
+        let result = handle(&scan, &request, None, "en-US")?;
         let wire = serde_json::to_string(&result)?;
         for hidden in [
             "library-internal",
@@ -190,7 +190,7 @@ fn opaque_navigation_incremental_refresh_and_removal_are_account_scoped() -> Res
             label: "Videos".into(),
             category: String::new(),
         };
-        let response = handle(&scan, &request, None, false)?;
+        let response = handle(&scan, &request, None, "en-US")?;
         sources.push(
             store
                 .read()?
@@ -259,7 +259,7 @@ fn jellyfin_groups_keep_show_art_and_metadata_separate_from_episodes() -> Result
         section: Section::Browse,
         ..Default::default()
     };
-    let page = store.read()?.page(&browse, false)?;
+    let page = store.read()?.page(&browse, "en-US")?;
     let show = page.items.iter().find(|i| i.folder).unwrap();
     assert_eq!(show.title, "Show");
     assert_eq!(show.description, "Series summary");
@@ -274,12 +274,116 @@ fn jellyfin_groups_keep_show_art_and_metadata_separate_from_episodes() -> Result
             group: show.group.clone(),
             ..Default::default()
         },
-        false,
+        "en-US",
     )?;
     assert_eq!(episodes.total, 1);
     assert!(episodes.items[0].hidden && episodes.items[0].description.is_empty());
     assert!(episodes.items[0].backdrop.starts_with("bsm"));
     store.remove_source(&source.id)?;
     assert!(store.read()?.shows.is_empty());
+    Ok(())
+}
+
+#[test]
+fn recursive_import_keeps_series_metadata_and_rejects_partial_refresh() -> Result<()> {
+    use std::sync::{Mutex, atomic::AtomicUsize};
+    struct Bulk {
+        fixture: Arc<Fixture>,
+        requests: Mutex<Vec<(String, usize, usize)>>,
+        mode: AtomicUsize,
+    }
+    impl Provider for Bulk {
+        fn list(&self, _: &str, _: usize, _: usize) -> openplayer_sources::Result<Page> {
+            panic!("no separate folder or season requests")
+        }
+        fn list_recursive(
+            &self,
+            parent: &str,
+            offset: usize,
+            limit: usize,
+        ) -> openplayer_sources::Result<Page> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((parent.into(), offset, limit));
+            let mode = self.mode.load(Ordering::Relaxed);
+            if mode == 5 && limit > 128 {
+                return Err(Error::Timeout);
+            }
+            if mode == 1 && limit > 256 {
+                return Err(Error::TooLarge);
+            }
+            let (folder, start) = match (offset, mode) {
+                (0, _) => ("library-internal", 0),
+                (1, _) => ("library-internal", 1),
+                (2, 2) => ("library-internal", 1),
+                (2, 3) => {
+                    return Ok(Page {
+                        items: vec![],
+                        total: 3,
+                    });
+                }
+                (2, _) => ("nested", 0),
+                _ => panic!("unexpected page"),
+            };
+            let mut page = self.fixture.list(folder, start, 1)?;
+            page.total = if offset == 2 && mode == 4 { 4 } else { 3 };
+            Ok(page)
+        }
+        fn metadata(&self, _: &str) -> openplayer_sources::Result<Item> {
+            unreachable!()
+        }
+        fn resolve(&self, _: &str, _: bool) -> openplayer_sources::Result<Stream> {
+            unreachable!()
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let store = Store::get(&temp.path().join("plugins"), "bulk");
+    let (account, fixture) = add_account(&store, "bulk")?;
+    let bulk = Arc::new(Bulk {
+        fixture,
+        requests: Mutex::new(vec![]),
+        mode: AtomicUsize::new(1),
+    });
+    store
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(account.id.clone(), bulk.clone());
+    let scan = Scan {
+        store: &store,
+        cancelled: &AtomicBool::new(false),
+        progress: &AtomicU8::new(0),
+        history: &[],
+    };
+    let source = Source {
+        id: key('s', &[&account.id, ""]),
+        account: account.id.clone(),
+        recursive: true,
+        ..account
+    };
+    assert_eq!(scan.remote(source.clone())?, 2);
+    assert_eq!(scan.progress.load(Ordering::Relaxed), 100);
+    let calls = std::mem::take(&mut *bulk.requests.lock().unwrap());
+    assert!(calls.iter().all(|(id, _, _)| id.is_empty()));
+    assert_eq!(
+        calls.iter().map(|(_, o, n)| (*o, *n)).collect::<Vec<_>>(),
+        [(0, 512), (0, 256), (1, 256), (2, 256)]
+    );
+    assert_eq!(
+        store.read()?.shows[&source.id]["nested"].meta.overview,
+        "Series summary"
+    );
+    bulk.mode.store(5, Ordering::Relaxed);
+    assert_eq!(scan.remote(source.clone())?, 2);
+    for mode in 2..=4 {
+        bulk.mode.store(mode, Ordering::Relaxed);
+        scan.progress.store(0, Ordering::Relaxed);
+        assert!(scan.remote(source.clone()).is_err());
+        assert_eq!(scan.progress.load(Ordering::Relaxed), 60);
+        let data = store.read()?;
+        assert_eq!(data.records.len(), 2);
+        assert!(data.records.values().all(|r| !r.missing));
+    }
     Ok(())
 }

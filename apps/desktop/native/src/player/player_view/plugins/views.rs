@@ -22,11 +22,14 @@ mod clipboard;
 pub(super) mod controls;
 mod editor;
 mod feed;
+mod fields;
 pub(in crate::player::player_view) mod library;
 mod live;
 mod panel;
 #[cfg(all(test, windows))]
 mod probe;
+#[cfg(all(test, windows))]
+mod probe_gallery;
 mod wall;
 mod window;
 #[cfg(all(test, windows))]
@@ -52,7 +55,9 @@ pub(in crate::player::player_view) struct Session {
     components: Vec<Component>,
     controls: controls::Form,
     inputs: BTreeMap<String, Entity<AddressInput>>,
+    drafts: fields::Drafts,
     pending: VecDeque<PlaybackEvent>,
+    refresh_language: bool,
     working: bool,
     job: Option<Arc<Work>>,
     identity: Arc<()>,
@@ -173,7 +178,7 @@ impl PlayerView {
             .contains(&openplayer_plugin_sdk::Permission::SubtitleRead);
         let title = manifest
             .name
-            .get(locale::resolve_language(&self.ui.language) == "zh-CN")
+            .for_locale(locale::resolve_language(&self.ui.language))
             .to_owned();
         let Some(approval) = registry.approval_key(&plugin).map(str::to_owned) else {
             return;
@@ -259,7 +264,9 @@ impl PlayerView {
             components: vec![],
             controls: Default::default(),
             inputs: BTreeMap::new(),
+            drafts: Default::default(),
             pending: VecDeque::new(),
+            refresh_language: false,
             working: false,
             job: None,
             identity: Arc::new(()),
@@ -355,13 +362,35 @@ impl PlayerView {
         self.next_guest_event(cx);
     }
 
+    pub(in crate::player::player_view) fn guest_language_changed(&mut self) {
+        let Some(view) = &mut self.plugins.view else {
+            return;
+        };
+        if let Some(manifest) = self
+            .plugins
+            .registry
+            .as_ref()
+            .and_then(|r| r.plugin(&view.plugin))
+        {
+            view.title = manifest
+                .name
+                .for_locale(locale::resolve_language(&self.ui.language))
+                .to_owned();
+        }
+        // Coalesce changes while the guest is working. The next request uses the latest locale.
+        view.refresh_language = view.spec.localized;
+    }
+
     fn next_guest_event(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = &mut self.plugins.view
             && !view.working
             && view.job.is_none()
-            && let Some(event) = view.pending.pop_front()
         {
-            self.guest_event(ViewEvent::Playback { event }, cx);
+            if std::mem::take(&mut view.refresh_language) {
+                self.guest_event(ViewEvent::LanguageChanged, cx);
+            } else if let Some(event) = view.pending.pop_front() {
+                self.guest_event(ViewEvent::Playback { event }, cx);
+            }
         }
     }
 
@@ -386,22 +415,21 @@ impl PlayerView {
         if view.working || view.job.is_some() {
             return;
         }
-        let mut fields: BTreeMap<_, _> = view
-            .inputs
-            .iter()
-            .filter_map(|(id, field)| {
-                Some((id.clone(), field.read(cx).unmarked_text()?.to_owned()))
-            })
-            .collect();
-        if fields.len() != view.inputs.len() || fields.values().any(|s| s.len() > 4096) {
+        if !matches!(event, ViewEvent::LanguageChanged)
+            && let Some(scroll) = &view.page_scroll
+        {
+            scroll.take_selection();
+        }
+        if let ViewEvent::Click { id } = &event
+            && view.disabled_action(id, cx)
+        {
+            return;
+        }
+        let Some(mut fields) = view.submit_fields(&event, cx) else {
             view.notice = Some(self.ui.label("plugins.invalidInput").into());
             cx.notify();
             return;
-        }
-        // Passwords enter the native credential vault, never the Wasm request or its state.
-        if view.catalog.is_some() {
-            fields.remove("catalog-secret");
-        }
+        };
         fields.extend(view.controls.values.clone());
         if view.export_options.is_some() {
             fields.insert("videoExport".into(), "true".into());
@@ -428,7 +456,14 @@ impl PlayerView {
         }
         let request = ViewRequest {
             action: view.action.clone(),
-            chinese: locale::resolve_language(&self.ui.language) == "zh-CN",
+            chinese: matches!(
+                locale::resolve_language(&self.ui.language),
+                "zh-CN" | "zh-Hant"
+            ),
+            locale: view
+                .spec
+                .localized
+                .then(|| locale::resolve_language(&self.ui.language).into()),
             event,
             playback: Some(PlaybackContext {
                 loaded: self.ui.loaded,
@@ -517,22 +552,9 @@ impl PlayerView {
         if let Some(ViewCommand::Catalog { request }) = response.command {
             return self.catalog_command(*request, response.state, cx);
         }
-        let mut inputs = BTreeMap::new();
-        for item in &response.components {
-            if let Component::Input { id, value, .. } = item {
-                if id == "catalog-secret" && view.catalog.is_some() {
-                    inputs.insert(id.clone(), AddressInput::password(cx));
-                    continue;
-                }
-                let input = view
-                    .inputs
-                    .remove(id)
-                    .filter(|_| fields.get(id) == Some(value))
-                    .unwrap_or_else(|| AddressInput::inline(value.clone(), cx));
-                inputs.insert(id.clone(), input);
-            }
+        if view.refresh_inputs(&response.components, cx) {
+            return Ok(());
         }
-        view.inputs = inputs;
         view.controls.refresh(&response.components);
         #[cfg(windows)]
         let scan = response.components.iter().any(|c|matches!(c, Component::Control(control) if matches!(control.widget,openplayer_plugin_sdk::Widget::DevicePicker{..})));
