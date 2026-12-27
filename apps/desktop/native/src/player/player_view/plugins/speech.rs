@@ -134,7 +134,7 @@ impl Reader {
         }
         #[cfg(not(windows))]
         {
-            legacy_audio(input, start_ms, end_ms, aid, cancelled)
+            decode_range(input, start_ms, end_ms, aid, cancelled)
         }
     }
 }
@@ -199,7 +199,15 @@ fn open_mpv(
         if matches!(input, Input::Relay(_)) || end_ms.is_none() {
             // Short look-ahead windows must not fill a second video cache.
             init.set_option("cache", "no")?;
+            #[cfg(windows)]
             init.set_option("demuxer-readahead-secs", "0")?;
+            #[cfg(not(windows))]
+            {
+                // Bounded relay seeks need a small packet queue, but must not
+                // wait for playback buffering before feeding the PCM encoder.
+                init.set_option("demuxer-readahead-secs", "0.25")?;
+                init.set_option("cache-pause", "no")?;
+            }
             init.set_option("network-timeout", "8")?;
             init.set_option("hr-seek", "yes")?;
         }
@@ -215,10 +223,10 @@ fn open_mpv(
     Ok(mpv)
 }
 
-// Service workers ship for Windows x64. Retain the portable range decoder
-// for library relay tests on platforms without that service runtime.
+// On Unix each bounded decode owns a private temporary directory. Drop it on
+// success, cancellation or error before passing only PCM to the service.
 #[cfg(not(windows))]
-fn legacy_audio(
+fn decode_range(
     input: &Input,
     start_ms: u64,
     end_ms: u64,
@@ -238,9 +246,10 @@ fn legacy_audio(
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         ensure!(
-            !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline,
+            !cancelled.load(Ordering::Relaxed),
             "Cancelled audio decoding"
         );
+        ensure!(Instant::now() < deadline, "Audio decoding timed out");
         match mpv.wait_event(0.025) {
             Some(Ok(Event::EndFile(reason)))
                 if reason == libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_EOF =>

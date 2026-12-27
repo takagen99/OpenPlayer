@@ -8,6 +8,7 @@ use openplayer_plugin_sdk::Placement;
 
 struct GuestWindow {
     owner: WeakEntity<PlayerView>,
+    title: String,
     identity: Arc<()>,
 }
 
@@ -63,6 +64,7 @@ impl PlayerView {
         let owner = cx.weak_entity();
         let identity = session.identity.clone();
         let ticket = identity.clone();
+        let title = session.title.clone();
         let bounds = Bounds::centered(None, size(px(432.), px(520.)), cx);
         let task = cx.open_window(
             WindowOptions {
@@ -87,11 +89,19 @@ impl PlayerView {
                         })
                         .detach();
                         cx.observe(&parent, |_, _, cx| cx.notify()).detach();
-                        GuestWindow { owner, identity }
+                        GuestWindow {
+                            owner,
+                            identity,
+                            title,
+                        }
                     });
                 }
                 window.remove_window();
-                cx.new(|_| GuestWindow { owner, identity })
+                cx.new(|_| GuestWindow {
+                    owner,
+                    identity,
+                    title,
+                })
             },
         );
         cx.spawn(async move |player, cx| {
@@ -117,13 +127,38 @@ impl Render for GuestWindow {
                 if !player.matches_guest(&self.identity) {
                     return None;
                 }
-                player.guest_panel(Duration::ZERO, true, window, cx)
+                if let Some(session) = &player.plugins.view
+                    && self.title != session.title
+                {
+                    window.set_window_title(&session.title);
+                    self.title.clone_from(&session.title);
+                }
+                player.guest_panel(
+                    player.clock.elapsed(),
+                    player.reduced_motion || cx.reduce_motion(),
+                    window,
+                    cx,
+                )
             })
             .ok()
             .flatten();
         if body.is_none() {
             window.remove_window();
         }
-        div().size_full().children(body)
+        div()
+            .size_full()
+            .on_key_down(cx.listener(|root, e: &gpui::KeyDownEvent, window, cx| {
+                if root
+                    .owner
+                    .update(cx, |player, cx| {
+                        player.matches_guest(&root.identity)
+                            && player.guest_field_key(e, window, cx)
+                    })
+                    .unwrap_or(false)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .children(body)
     }
 }

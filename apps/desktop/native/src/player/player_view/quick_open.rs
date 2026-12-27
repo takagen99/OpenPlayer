@@ -1,5 +1,6 @@
 pub(super) mod address;
 mod cache;
+pub(in crate::player) use cache::browser_cache_bytes;
 mod listing;
 mod locations;
 mod motion;
@@ -793,6 +794,30 @@ fn scan_directory(
 
 fn is_dot_named(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
+}
+
+#[cfg(all(test, windows))]
+pub(super) async fn probe_open_video(
+    window: gpui::WindowHandle<PlayerView>,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<()> {
+    let media = PathBuf::from(std::env::var_os("OPENPLAYER_BENCH_MEDIA").unwrap());
+    window.update(cx, |v, _, cx| {
+        v.show_quick_open(QuickOpenMode::Open, cx);
+        v.quick_open_directory(media.parent().unwrap().to_owned(), cx);
+    })?;
+    for _ in 0..100 {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(50))
+            .await;
+        if window.update(cx, |v, _, cx| {
+            v.click_quick_entry(0, Some(&media), true, cx);
+            v.quick_open.is_none()
+        })? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("video not found in the built-in browser")
 }
 
 #[cfg(all(test, windows))]

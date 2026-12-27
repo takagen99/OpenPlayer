@@ -4,9 +4,20 @@
 
 Opening a file should start playback with minimal overhead. OpenPlayer starts libmpv on demand. AI models, compute runtimes and separate services should load only when a feature needs them. OpenPlayer uses Rust and GPUI Fast for the native app. libmpv remains the sole playback engine.
 
-**[3.1.1](../releases/v3.1.1.md) is the baseline for the [3.2.0 local test build](../releases/v3.2.0.md).** Windows gets the first rendering and performance work. macOS and Linux retain the shared playback experience, UI, data and plugin contracts. Performance figures guide comparisons on the same machine. They never gate CI or publication.
+**[3.8.1](../releases/v3.8.1.md) is the baseline for the [3.9.0 local build](../releases/v3.9.0.md).** Verify the Settings window, playback cost and plugin compatibility on Windows first. Performance numbers guide comparisons on the same machine. They never gate CI or publication.
 
 ## Releases and current work
+
+### 3.9.0 · Local verification
+
+- Separate the player and Settings windows. Check focus during playback, responsive layouts in nine languages, hover help and keyboard access.
+- Share native controls across the host and plugins. Pages, search and the Modified filter use the same entries. Restore individual defaults with temporary undo. Plugins can describe their presentation in the [Rust SDK](../plugins/native-sdk.md).
+- Preview the playback bar and context menu before editing. Keep existing preference keys and packages compatible. Continue to distribute plugins and their runtimes separately.
+
+### Earlier milestones
+
+[3.6.0](../releases/v3.6.0.md) · [3.7.0](../releases/v3.7.0.md) · [3.8.0](../releases/v3.8.0.md) · [3.8.1](../releases/v3.8.1.md)
+
 
 The [3.0.0 development and local acceptance plan](roadmap-3.0.md) covers the features originally proposed for 2.6.0. The maintainer tests local builds before publication.
 

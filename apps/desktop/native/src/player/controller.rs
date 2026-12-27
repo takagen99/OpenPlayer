@@ -4,6 +4,8 @@ mod preferences;
 #[cfg(test)]
 mod tests;
 mod ui;
+pub(super) use ui::LayoutSnapshot;
+pub(super) use ui::valid_accent;
 
 use std::{
     collections::BTreeMap,
@@ -30,6 +32,10 @@ use crate::{
 };
 
 use self::preferences::{Preferences, storage_directory};
+
+pub(super) fn plugin_open_profile() -> PathBuf {
+    storage_directory().join("plugin-open")
+}
 
 /// Keep the profile occupied from startup through shutdown. The bridge
 /// serializes default launches and may explicitly request a second player.
@@ -527,6 +533,10 @@ impl Controller {
         self.schedule_settings();
     }
 
+    pub(super) fn settings_revision(&self) -> u64 {
+        self.preferences.revision()
+    }
+
     pub(super) fn plugin_directory(&self) -> PathBuf {
         self.store_path.with_file_name("plugins")
     }
@@ -578,7 +588,18 @@ impl Controller {
     }
 
     pub(super) fn reset_subtitle_style(&mut self) -> Result<()> {
-        let style = SubtitleStyle::default();
+        self.restore_subtitle_style(SubtitleStyle::default())
+    }
+
+    pub(super) fn reset_subtitle_field(&mut self, id: &str) -> Result<()> {
+        let mut style = self.subtitle_style.clone();
+        if !style.reset_field(id) {
+            return Ok(());
+        }
+        self.restore_subtitle_style(style)
+    }
+
+    fn restore_subtitle_style(&mut self, style: SubtitleStyle) -> Result<()> {
         if style != self.subtitle_style
             && let Some(mpv) = &self.mpv
         {
@@ -684,6 +705,9 @@ impl Controller {
         if self.ui.incognito || self.session.is_private() {
             return None;
         }
+        self.browser_cache_location()
+    }
+    pub(super) fn browser_cache_location(&self) -> Option<PathBuf> {
         let profile = self.store_path.parent()?.parent()?.file_name()?;
         Some(dirs::cache_dir()?.join(profile).join("browser-v1"))
     }

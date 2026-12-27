@@ -24,7 +24,9 @@ impl PlayerView {
             "position":ui.position,"duration":ui.duration,"volume":ui.volume,"muted":ui.muted,"speed":ui.speed,"loop":ui.loop_mode,
             "tracks":tracks,"queueIndex":ui.queue_index,"queueSize":ui.queue.len(),"subtitleDelay":ui.subtitle_delay,
             "videoFill":ui.video_fill,"softwareDecode":ui.software_decode,"language":ui.language,"quietKeyboard":ui.quiet_keyboard,
-            "titlebarOpacity":ui.titlebar_opacity,"transportOpacity":ui.transport_opacity})
+            "titlebarOpacity":self.palette.titlebar.a,"transportOpacity":self.palette.transport.a,
+            "panelOpacity":self.palette.plugin_panel.a,"rememberLayout":ui.layout.enabled,"theme":ui.theme_id,
+            "monitorVisible":self.monitor_visible()})
     }
     pub(super) fn control_command(
         &mut self,
@@ -42,18 +44,80 @@ impl PlayerView {
         let mut accepted = false;
         match name {
             "player_state" => return Ok(self.state()),
+            "theme_list" => return Ok(self.themes()),
+            "theme_apply" => return self.apply_theme_input(args, cx),
+            "display_list" => {
+                return Ok(
+                    json!({"displays":crate::player::window_layout::placement::screens(cx)}),
+                );
+            }
+            "window_get" | "window_set" => {
+                use crate::player::window_layout::placement;
+                let handle = self.window_handle;
+                if name == "window_get" {
+                    let mut value = handle
+                        .update(cx, |_, window, cx| placement::query(window, cx))
+                        .map_err(|e| e.to_string())?;
+                    value["layout"] = json!(self.ui.layout);
+                    return Ok(value);
+                }
+                let req: placement::Request =
+                    serde_json::from_value(args).map_err(|e| e.to_string())?;
+                self.layout_changed.set(false);
+                #[cfg(unix)]
+                {
+                    self.suppress_layout =
+                        std::time::Instant::now() + std::time::Duration::from_secs(1);
+                }
+                return handle
+                    .update(cx, |_, window, cx| placement::apply(req, window, cx))
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string());
+            }
+            "window_layout" => {
+                let mut layout = self.ui.layout.clone();
+                if args.get("reset").is_some_and(|v| v == true) {
+                    layout.saved = None;
+                }
+                if let Some(enabled) = args.get("enabled") {
+                    layout.enabled = enabled.as_bool().ok_or("Expected enabled boolean")?;
+                }
+                self.controller.set_layout(layout.clone());
+                self.after_command(cx);
+                return Ok(json!(layout));
+            }
+            "player_monitor" => {
+                if args
+                    .as_object()
+                    .is_none_or(|obj| obj.keys().any(|k| k != "visible"))
+                {
+                    return Err("Expected only an optional visible boolean".into());
+                }
+                if let Some(value) = args.get("visible") {
+                    self.set_monitor(value.as_bool().ok_or("visible must be a boolean")?, cx);
+                }
+                return Ok(json!({"enabled":self.monitor,"visible":self.monitor_visible()}));
+            }
             "player_diagnostics" => {
                 #[cfg(windows)]
                 let effects = self.effect_diagnostics();
                 #[cfg(unix)]
                 let effects = Value::Null;
-                let dropped = self
-                    .controller
-                    .plugin_media()
-                    .and_then(|(mpv, _)| mpv.get_property::<i64>("frame-drop-count").ok());
-                return Ok(
-                    json!({"effects":effects,"droppedFrames":dropped,"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"fps":ui.fps,"softwareDecode":ui.software_decode,"audioCodec":ui.audio_codec,"playbackError":ui.error.is_some()}),
-                );
+                if self.refresh_decode_stats() && self.monitor_visible() {
+                    cx.notify();
+                }
+                let stats = self.decode_stats.as_ref();
+                return Ok(json!({
+                    "effects":effects, "version":env!("CARGO_PKG_VERSION"),
+                    "platform":std::env::consts::OS, "architecture":std::env::consts::ARCH,
+                    "fps":self.ui.fps, "softwareDecode":self.ui.software_decode,
+                    "audioCodec":self.ui.audio_codec, "playbackError":self.ui.error.is_some(),
+                    "monitorVisible":self.monitor_visible(),
+                    "droppedFrames":stats.and_then(|s| s.dropped),
+                    "decoderDroppedFrames":stats.and_then(|s| s.decoder_dropped),
+                    "videoBitrateBps":stats.and_then(|s| s.video_bps),
+                    "audioBitrateBps":stats.and_then(|s| s.audio_bps),
+                }));
             }
             "media_roots" => return Ok(json!({"folders":media::display_roots(&policy.roots)})),
             "history_list" => {
@@ -139,10 +203,14 @@ impl PlayerView {
                 let value = &args["value"];
                 let range = |min, max| value.as_f64().is_some_and(|n| (min..=max).contains(&n));
                 let action = match key {
-                    "volume" | "titlebarOpacity" | "transportOpacity" if range(0., 1.) => key,
+                    "volume" | "titlebarOpacity" | "transportOpacity" | "panelOpacity"
+                        if range(0., 1.) =>
+                    {
+                        key
+                    }
                     "speed" if range(0.25, 4.) => key,
                     "subtitleDelay" if ui.loaded && range(-10., 10.) => key,
-                    "videoFill" | "quietKeyboard" if value.is_boolean() => key,
+                    "videoFill" | "quietKeyboard" | "rememberLayout" if value.is_boolean() => key,
                     "muted" if value.is_boolean() => {
                         if *value != ui.muted {
                             "toggleMute"
@@ -157,7 +225,7 @@ impl PlayerView {
                             return Ok(self.state());
                         }
                     }
-                    "language" if matches!(value.as_str(), Some("en-US" | "zh-CN" | "system")) => {
+                    "language" if value.as_str().is_some_and(crate::player::locale::supported) => {
                         key
                     }
                     "loop" if matches!(value.as_str(), Some("off" | "one" | "all")) => key,

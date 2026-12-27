@@ -10,9 +10,8 @@ use super::{ActionOrigin, PlayerView};
 use crate::player::video::VideoEffect;
 use crate::player::{
     locale,
-    settings::toolbar_choice_button,
     theme::icon,
-    toolbar::{NativePlaybackControl, PlaybackToolbarLayout},
+    toolbar::{NativePlaybackControl, PlaybackToolbarLayout, PluginButton},
     widgets::{command, heading, icon_button, icon_button_box, item_id, row, text_button, tooltip},
     window_layout::COMPACT_WIDTH,
 };
@@ -27,12 +26,13 @@ pub(super) enum PlaybackControlPopup {
 }
 
 pub(super) fn action_supported(command: &HostAction) -> bool {
+    // Service availability is checked against the installed per-platform
+    // executable by the registry. Only video effects require the D3D11 path.
     cfg!(all(windows, target_arch = "x86_64"))
-        || !matches!(command, HostAction::OpenService { .. })
-            && !matches!(
-                command.panel(),
-                Some(NativePanel::FrameGeneration | NativePanel::NeuralRendering)
-            )
+        || !matches!(
+            command.panel(),
+            Some(NativePanel::FrameGeneration | NativePanel::NeuralRendering)
+        )
 }
 
 fn control_actions(plugin: &PluginManifest) -> impl Iterator<Item = &Action> {
@@ -63,7 +63,7 @@ fn video_effect(panel: NativePanel) -> Option<VideoEffect> {
     }
 }
 
-pub(super) fn control_icon(icon: PlaybackControlIcon) -> &'static str {
+pub(in crate::player) fn control_icon(icon: PlaybackControlIcon) -> &'static str {
     match icon {
         PlaybackControlIcon::Frames => "frames",
         PlaybackControlIcon::Sparkles => "sparkles",
@@ -79,20 +79,22 @@ pub(super) fn plugin_icon(
     plugin: &PluginManifest,
     fallback: PlaybackControlIcon,
 ) -> gpui::SharedString {
-    plugin.icon_path.as_ref().map_or_else(
-        || control_icon(fallback).into(),
-        |path| format!("plugin-icon:{path}").into(),
-    )
+    let path = plugin.icon_path.as_ref().map_or_else(
+        || control_icon(fallback).to_owned(),
+        |path| format!("plugin-icon:{path}"),
+    );
+    format!("plugin:{}:icon|{path}", plugin.id).into()
 }
 
 pub(super) fn playback_icon(plugin: &PluginManifest) -> gpui::SharedString {
-    plugin_icon(
+    let icon = plugin_icon(
         plugin,
         plugin
             .playback_control
             .as_ref()
             .map_or_default(|control| control.icon),
-    )
+    );
+    icon.replacen(":icon|", ":toolbar|", 1).into()
 }
 
 // A toolbar entry with additional commands must keep its own menu.
@@ -103,6 +105,15 @@ fn group_panel(plugin: &PluginManifest) -> Option<NativePanel> {
             NativePanel::FrameGeneration | NativePanel::NeuralRendering
         )
     })
+}
+
+// A provider switch must not move a shared engine button.
+fn toolbar_key(plugin: &PluginManifest) -> String {
+    match group_panel(plugin) {
+        Some(NativePanel::FrameGeneration) => "group:frameGeneration".into(),
+        Some(NativePanel::NeuralRendering) => "group:neuralRendering".into(),
+        _ => format!("plugin:{}", plugin.id),
+    }
 }
 
 #[derive(Default)]
@@ -150,12 +161,14 @@ impl PlayerView {
         let panel = self.plugins.video_effect_panel(effect)?;
         let choice = panel.selected()?;
         let plugin = self.plugins.registry.as_ref()?.plugin(&panel.plugin)?;
-        let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
-        let mut name = plugin.name.get(chinese).to_string();
+        let language = locale::resolve_language(&self.ui.language);
+        let mut name = plugin.name.for_locale(language).to_string();
         if let Some(factor) = choice.factor() {
             name.push_str(&format!(" · {}×", factor.multiplier()));
         }
-        if !panel.running() {
+        if panel.failed() {
+            name.push_str(" !");
+        } else if !panel.running() {
             name.push_str(" …");
         }
         Some(name)
@@ -166,7 +179,7 @@ impl PlayerView {
         plugin: &PluginManifest,
         effect: VideoEffect,
         opened: bool,
-        chinese: bool,
+        language: &str,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         use gpui::{Animation, AnimationExt};
@@ -187,7 +200,7 @@ impl PlayerView {
         };
         let label = self
             .engine_summary(effect)
-            .unwrap_or_else(|| self.control_name(plugin, chinese));
+            .unwrap_or_else(|| self.control_name(plugin, language));
         let button = icon_button_box(item_id("playback-plugin", &plugin.id), palette, opened)
             .relative()
             .child(icon(playback_icon(plugin), color, 17.))
@@ -213,6 +226,8 @@ impl PlayerView {
                     )
                 }
             });
+        #[cfg(test)]
+        let button = probe::track(button, &plugin.id);
         command(
             tooltip(button, label, palette),
             "togglePlaybackPlugin",
@@ -231,12 +246,12 @@ impl PlayerView {
         let mut content = div().flex().flex_col().gap_2();
         let engines: Vec<_> = self.engines(effect).collect();
         if engines.len() > 1 {
-            let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
+            let language = locale::resolve_language(&self.ui.language);
             let current = self.plugins.video_effect_panel(effect);
             content = content.child(div().flex().flex_wrap().gap_2().children(
                 engines.into_iter().map(|plugin| {
                     let id = plugin.id.clone();
-                    let mut name = plugin.name.get(chinese).to_string();
+                    let mut name = plugin.name.for_locale(language).to_string();
                     if current.is_some_and(|p| p.plugin == id && p.running()) {
                         name.push_str(" ●");
                     } else if self
@@ -261,15 +276,36 @@ impl PlayerView {
                     }))
                 }),
             ));
-            if current.is_some_and(|p| p.plugin != panel.plugin)
+            if let Some(active) = current
                 && let Some(summary) = self.engine_summary(effect)
             {
-                content = content.child(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette.accent)
-                        .child(summary),
-                );
+                let status = if active.failed() {
+                    "plugins.effectFailed"
+                } else if active.running() {
+                    "plugins.effectRunning"
+                } else {
+                    "plugins.effectPending"
+                };
+                content = content.child(crate::player::widgets::status_line(
+                    self.palette,
+                    self.ui.label(status),
+                    summary,
+                    active.failed(),
+                ));
+                if active.plugin != panel.plugin
+                    && let Some(viewed) = self
+                        .plugins
+                        .registry
+                        .as_ref()
+                        .and_then(|r| r.plugin(&panel.plugin))
+                {
+                    content = content.child(crate::player::widgets::status_line(
+                        self.palette,
+                        self.ui.label("plugins.effectBrowsing"),
+                        viewed.name.for_locale(language).to_string(),
+                        false,
+                    ));
+                }
             }
         }
         content.child(self.video_effect_fields(effect, panel, cx))
@@ -329,11 +365,11 @@ impl PlayerView {
 }
 
 impl PlayerView {
-    fn control_name(&self, plugin: &PluginManifest, chinese: bool) -> String {
+    fn control_name(&self, plugin: &PluginManifest, language: &str) -> String {
         match group_panel(plugin) {
             Some(NativePanel::FrameGeneration) => self.ui.label("plugins.xefgTitle").to_string(),
             Some(NativePanel::NeuralRendering) => self.ui.label("plugins.neuralGroup").to_string(),
-            _ => plugin.name.get(chinese).to_owned(),
+            _ => plugin.name.for_locale(language).to_owned(),
         }
     }
 
@@ -372,44 +408,58 @@ impl PlayerView {
         self.controller.native_playback_control_visible(control)
     }
 
-    pub(in crate::player) fn plugin_playback_preference_buttons(
-        &self,
-        cx: &Context<Self>,
-    ) -> Vec<Stateful<Div>> {
+    pub(in crate::player) fn layout_plugins_busy(&self) -> bool {
+        self.plugins.busy
+    }
+
+    pub(in crate::player) fn plugin_toolbar_choices(&self) -> Vec<PluginButton> {
         let Some(registry) = self.plugins.registry.as_ref() else {
             return Vec::new();
         };
-        let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
-        let mut groups = ToolbarGroups::default();
-        registry
-            .plugins()
-            .filter_map(|plugin| {
-                let visible = self.playback_control_visibility(plugin)?;
-                let enabled = self.is_plugin_enabled(registry, &plugin.id);
-                if group_panel(plugin).is_some() && (!enabled || !groups.admit(plugin)) {
-                    return None;
+        let language = locale::resolve_language(&self.ui.language);
+        let mut buttons: Vec<(_, PluginButton)> = Vec::new();
+        for (index, plugin) in registry.plugins().enumerate() {
+            let Some(visible) = self.playback_control_visibility(plugin) else {
+                continue;
+            };
+            let enabled = self.is_plugin_enabled(registry, &plugin.id);
+            let key = toolbar_key(plugin);
+            let default_visible = plugin
+                .playback_control
+                .as_ref()
+                .is_some_and(|c| c.default_visible);
+            if group_panel(plugin).is_some() {
+                if !enabled {
+                    continue;
                 }
-                let button = toolbar_choice_button(
-                    item_id("plugin-toolbar-choice", &plugin.id),
-                    self.control_name(plugin, chinese),
-                    playback_icon(plugin),
+                if let Some((rank, peer)) = buttons.iter_mut().find(|(_, b)| b.key == key) {
+                    peer.default_visible |= default_visible;
+                    if visible && !peer.visible {
+                        *rank = (!default_visible, index);
+                        peer.plugin.clone_from(&plugin.id);
+                        peer.glyph = playback_icon(plugin);
+                        peer.visible = true;
+                    }
+                    continue;
+                }
+            }
+            buttons.push((
+                (!default_visible, index),
+                PluginButton {
+                    key,
+                    plugin: plugin.id.clone(),
+                    label: self.control_name(plugin, language),
+                    glyph: playback_icon(plugin),
                     visible,
-                    self.palette,
-                );
-                let button = if !enabled {
-                    tooltip(button, self.ui.label("plugins.disabled"), self.palette)
-                } else {
-                    button
-                };
-                Some(command(
-                    button,
-                    "togglePluginPlaybackControl",
-                    json!(plugin.id),
-                    !self.plugins.busy && enabled,
-                    cx,
-                ))
-            })
-            .collect()
+                    default_visible,
+                    enabled,
+                },
+            ));
+        }
+        // Match the provider chosen by visible_playback_controls, including
+        // when an older preference hid only the first provider in a group.
+        buttons.sort_by_key(|(rank, _)| *rank);
+        buttons.into_iter().map(|(_, button)| button).collect()
     }
 
     pub(in crate::player::player_view) fn toggle_plugin_playback_control(&mut self, id: &str) {
@@ -449,7 +499,11 @@ impl PlayerView {
     }
 
     pub(in crate::player::player_view) fn close_playback_control_popup(&mut self) -> bool {
-        self.plugins.playback_control_popup.take().is_some()
+        let closed = self.plugins.playback_control_popup.take().is_some();
+        if closed {
+            self.transport_tick = None;
+        }
+        closed
     }
 
     pub(super) fn reconcile_playback_control_popup(&mut self) {
@@ -543,6 +597,8 @@ impl PlayerView {
         }
         self.plugins.message = None;
         self.plugins.playback_control_popup = Some(popup);
+        // Replace a pending 33 ms progress update with the faster animation tick.
+        self.transport_tick = None;
     }
 
     pub(super) fn open_native_plugin_panel(
@@ -593,6 +649,9 @@ impl PlayerView {
                 .as_ref()
                 .is_some_and(|control| control.default_visible)
         });
+        if !self.ui.toolbar_order.is_empty() {
+            entries.sort_by_cached_key(|plugin| self.ui.toolbar_order.rank(&toolbar_key(plugin)));
+        }
         entries
     }
 
@@ -601,7 +660,7 @@ impl PlayerView {
         direct: usize,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
-        let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
+        let language = locale::resolve_language(&self.ui.language);
         let current = self.plugins.playback_control_popup.as_ref();
         let palette = self.palette;
         self.toolbar_plugins()
@@ -621,19 +680,22 @@ impl PlayerView {
                 let id = item_id("playback-plugin", &plugin.id);
                 #[cfg(windows)]
                 if let Some(effect)=panel.and_then(video_effect) {
-                    return self.engine_button(plugin, effect, opened, chinese, cx);
+                    return self.engine_button(plugin, effect, opened, language, cx);
                 }
                 let (button, label) = if recording {
                     (
                         icon_button_box(id, palette, true).child(icon("record", palette.danger, 17.)),
-                        self.ui.label("plugins.captureRecording"),
+                        self.controller.recording_status().map_or_else(||self.ui.label("plugins.captureRecording"),
+                        |(source,elapsed)|format!("{} · {} · {elapsed}", self.ui.label("plugins.captureRecording"), self.ui.label(source)).into()),
                     )
                 } else {
                     (
                         icon_button(id, playback_icon(plugin), palette, opened),
-                        self.control_name(plugin,chinese).into(),
+                        self.control_name(plugin,language).into(),
                     )
                 };
+                #[cfg(all(test,windows))]
+                let button = probe::track(button,&plugin.id);
                 command(
                     tooltip(button, label, palette),
                     "togglePlaybackPlugin",
@@ -648,7 +710,7 @@ impl PlayerView {
     fn playback_overflow_rows(&self, window: &Window, cx: &Context<Self>) -> Div {
         let layout = self.playback_toolbar_layout(window.viewport_size().width);
         let palette = self.palette;
-        let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
+        let language = locale::resolve_language(&self.ui.language);
         div()
             .flex()
             .flex_col()
@@ -670,7 +732,7 @@ impl PlayerView {
                             view.send_in_window("contextItem", json!(control.action()), window, cx);
                         }))
                 })
-                .when(!enabled, |el| el.opacity(0.42))
+                .when(!enabled, crate::player::widgets::disabled)
             }))
             .children(
                 self.toolbar_plugins()
@@ -684,7 +746,7 @@ impl PlayerView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(self.control_name(plugin, chinese)),
+                                        .child(self.control_name(plugin, language)),
                                 )
                                 .child(icon("chevronRight", palette.muted, 13.)),
                             "choosePlaybackPlugin",
@@ -712,7 +774,7 @@ impl PlayerView {
         reduced: bool,
         window: &mut Window,
     ) -> Frame {
-        self.plugins.playback_popup_entrance.frame(
+        self.plugins.playback_popup_entrance.popover(
             self.plugins.playback_control_popup.as_ref(),
             now,
             reduced,
@@ -726,14 +788,25 @@ impl PlayerView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        let popup = self.plugins.playback_control_popup.as_ref()?;
+        // Keep drawing the same host controls through exit. Logical dismissal
+        // is immediate and the overlay below shields the outgoing controls.
+        let popup = self.plugins.playback_popup_entrance.mounted_key()?;
         let palette = self.palette;
         let viewport = window.viewport_size();
         let compact = viewport.width < COMPACT_WIDTH;
         let side = px(if compact { 10. } else { 24. });
         let bottom = px(if compact { 94. } else { 114. });
-        let height = (viewport.height - bottom - px(18.)).max(px(100.));
-        let chinese = locale::resolve_language(&self.ui.language) == "zh-CN";
+        let height = (viewport.height - bottom - px(18.)).max(px(32.));
+        let shell = div()
+            .absolute()
+            .right(side)
+            .bottom(bottom - px(motion.target().y_px()))
+            .opacity(motion.target().alpha())
+            .w((viewport.width - side * 2.).min(px(400.)))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(palette.line);
+        let language = locale::resolve_language(&self.ui.language);
         let close = command(
             tooltip(
                 icon_button("close-plugin-control", "close", palette, false).size(px(28.)),
@@ -751,9 +824,13 @@ impl PlayerView {
                 self.playback_overflow_rows(window, cx),
             ),
             PlaybackControlPopup::Plugin { id, panel } => {
-                let plugin = self.plugins.registry.as_ref()?.plugin(id)?;
+                let registry = self.plugins.registry.as_ref()?;
+                if !self.is_plugin_enabled(registry, id) {
+                    return None;
+                }
+                let plugin = registry.plugin(id)?;
                 let content = div().flex().flex_col().gap_2();
-                let title = self.control_name(plugin, chinese);
+                let title = self.control_name(plugin, language);
                 #[cfg(windows)]
                 let effect = panel.and_then(video_effect);
                 #[cfg(windows)]
@@ -780,7 +857,7 @@ impl PlayerView {
                                 command(
                                     text_button(
                                         item_id("playback-plugin-action", &action.id),
-                                        action.label.get(chinese).to_owned(),
+                                        action.label.for_locale(language).to_owned(),
                                         palette,
                                         false,
                                     ),
@@ -811,21 +888,16 @@ impl PlayerView {
                 (title, content)
             }
         };
+        #[cfg(all(test, windows))]
+        let content = probe::content(content, motion);
+        let color = match popup {
+            PlaybackControlPopup::Overflow => palette.transport,
+            PlaybackControlPopup::Plugin { id, .. } => self.plugin_panel_background(id),
+        };
         Some(
-            div()
-                .absolute()
-                .right(side)
-                .bottom(bottom - px(motion.target().y_px()))
-                .opacity(motion.target().alpha())
-                .w((viewport.width - side * 2.).min(px(400.)))
-                .rounded(px(14.))
-                .border_1()
-                .border_color(palette.line)
-                .bg(match popup {
-                    PlaybackControlPopup::Overflow => palette.transport,
-                    PlaybackControlPopup::Plugin { id, .. } => self.plugin_panel_background(id),
-                })
-                .shadow_md()
+            shell
+                .bg(color)
+                .shadow(palette.elevation())
                 .occlude()
                 .child(
                     div()
@@ -846,7 +918,10 @@ impl PlayerView {
                                 .child(close),
                         )
                         .child(content),
-                ),
+                )
+                .when(!motion.is_present(), |el| {
+                    el.child(div().absolute().inset_0().occlude())
+                }),
         )
     }
 }
@@ -905,6 +980,11 @@ impl PlayerView {
     }
 }
 
+#[cfg(all(test, windows))]
+mod probe;
+#[cfg(all(test, windows))]
+pub(in crate::player::player_view) use probe::probe_panel_open;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +1013,23 @@ mod tests {
         assert!(!groups.admit(&engine(NativePanel::NeuralRendering)));
         assert!(groups.admit(&engine(NativePanel::Capture)));
         assert!(groups.admit(&engine(NativePanel::Capture)));
+        let mut other = engine(NativePanel::FrameGeneration);
+        other.id = "another-provider".into();
+        assert_eq!(
+            toolbar_key(&other),
+            toolbar_key(&engine(NativePanel::FrameGeneration))
+        );
+        assert_ne!(
+            toolbar_key(&other),
+            toolbar_key(&engine(NativePanel::NeuralRendering))
+        );
+    }
+
+    #[test]
+    fn validated_service_actions_are_visible_on_every_supported_platform() {
+        assert!(action_supported(&HostAction::OpenService {
+            minimum_host_version: "3.6.0".into()
+        }));
     }
 
     #[test]
@@ -951,6 +1048,7 @@ mod tests {
                         view: View {
                             minimum_host_version: "3.1.0".into(),
                             placement: Placement::Workspace,
+                            localized: false,
                             events: vec![],
                         },
                     },

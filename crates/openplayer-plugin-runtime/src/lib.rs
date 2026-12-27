@@ -1,6 +1,8 @@
 //! API 2 and 3 package discovery and permission-checked action dispatch.
+pub mod cache;
 pub mod network;
 pub mod service;
+pub mod theme;
 mod tools;
 mod updates;
 mod views;
@@ -26,14 +28,14 @@ const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_SKILL: usize = 64 * 1024;
 const MAX_SERVICE: usize = 16 * 1024 * 1024;
 fn module_limit(runtime: Option<Runtime>) -> usize {
-    if runtime == Some(Runtime::Service) {
+    if matches!(runtime, Some(Runtime::Service | Runtime::Theme)) {
         MAX_SERVICE
     } else {
         MAX_WASM
     }
 }
 const MAX_WASM: usize = 1024 * 1024;
-const MAX_USER_PACKAGES: usize = 64;
+pub const MAX_USER_PACKAGES: usize = 64;
 
 pub type Builtin = (&'static [u8], Option<&'static [u8]>);
 
@@ -114,11 +116,31 @@ struct Package {
     skill: Option<String>,
     guest: Option<Guest>,
     native: Option<Arc<[u8]>>,
+    theme: Option<Arc<theme::ThemeBundle>>,
     bundled: bool,
     approval_key: String,
 }
 
 impl Package {
+    fn identity(
+        manifest: &PluginManifest,
+        module: Option<&[u8]>,
+        skill: Option<&str>,
+    ) -> Result<String, String> {
+        let mut digest = Sha256::new();
+        digest.update(manifest.to_json()?.as_bytes());
+        digest.update([0]);
+        digest.update(module.unwrap_or_default());
+        if let Some(text) = skill {
+            digest.update(Sha256::digest(text.as_bytes()));
+        }
+        Ok(format!(
+            "{}@{}",
+            manifest.id,
+            hex::encode(digest.finalize())
+        ))
+    }
+
     fn new(
         manifest: PluginManifest,
         wasm: Option<Vec<u8>>,
@@ -132,17 +154,18 @@ impl Package {
         let approval_key = if bundled {
             manifest.id.clone()
         } else {
-            let mut digest = Sha256::new();
-            digest.update(manifest.to_json()?.as_bytes());
-            digest.update([0]);
-            digest.update(wasm.as_deref().unwrap_or_default());
-            if let Some(text) = &skill {
-                digest.update(Sha256::digest(text.as_bytes()));
-            }
-            format!("{}@{}", manifest.id, hex::encode(digest.finalize()))
+            Self::identity(&manifest, wasm.as_deref(), skill.as_deref())?
         };
         let view = views::check_host(&manifest)?;
         let mut wasm = wasm;
+        let theme = if manifest.runtime == Some(Runtime::Theme) {
+            let bytes = wasm.take().ok_or("Missing theme assets")?;
+            Some(Arc::new(
+                theme::ThemeBundle::decode(&bytes).map_err(|e| format!("{e:#}"))?,
+            ))
+        } else {
+            None
+        };
         let native = if matches!(manifest.runtime, Some(Runtime::Native | Runtime::Service)) {
             let code = wasm.take().ok_or("missing native module")?;
             check_module(&manifest, &code)?;
@@ -159,6 +182,7 @@ impl Package {
             manifest,
             skill,
             native,
+            theme,
             guest,
             bundled,
             approval_key,
@@ -182,6 +206,10 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
+    pub fn theme(&self, id: &str) -> Option<Arc<theme::ThemeBundle>> {
+        self.packages.get(id)?.theme.clone()
+    }
+
     /// Load packaged plugins and take a snapshot of the user directory. Editors
     /// may replace its contents while OpenPlayer is running; a rescan picks up
     /// changes without modifying a previously approved snapshot.
@@ -328,6 +356,21 @@ impl PluginRegistry {
 
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// Resolve a host-only panel without reading the player or executing guest code.
+    /// A Wasm guest can redirect even an apparent panel opener to another action.
+    pub fn static_panel(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Option<openplayer_plugin_sdk::NativePanel> {
+        if self.packages.get(plugin_id)?.guest.is_some() {
+            return None;
+        }
+        self.invoke(plugin_id, action_id, PlaybackContext::default())
+            .ok()?
+            .panel()
     }
 
     pub fn invoke(
@@ -513,6 +556,9 @@ fn check_native(code: &[u8]) -> Result<(), String> {
 
 fn check_module(manifest: &PluginManifest, code: &[u8]) -> Result<(), String> {
     match manifest.runtime {
+        Some(Runtime::Theme) => theme::ThemeBundle::decode(code)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}")),
         Some(Runtime::Native) => check_native(code),
         Some(Runtime::Service) => service::validate(code),
         Some(Runtime::Wasm) => {

@@ -3,7 +3,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use gpui::Window;
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, TitlebarOptions, WindowOptions};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -14,11 +14,13 @@ mod frame_read;
 mod interaction;
 mod locale;
 mod media_info;
+mod menu;
 mod motion;
 mod panels;
 #[cfg(windows)]
 mod picture;
 mod player_view;
+mod plugin_open;
 #[cfg(windows)]
 mod remote_gpu;
 mod search;
@@ -37,6 +39,8 @@ mod video;
 #[path = "video_unix.rs"]
 mod video;
 mod widgets;
+#[cfg(windows)]
+mod window_corners;
 mod window_layout;
 
 use self::{controller::Controller, player_view::PlayerView, video::VideoRenderer};
@@ -46,6 +50,8 @@ const WINDOW_TITLE: &str = "OpenPlayer";
 #[derive(Default)]
 struct Options {
     media: Vec<PathBuf>,
+    packages: Vec<PathBuf>,
+    market: Option<String>,
     adapter: Option<u32>,
     mcp_profile: Option<PathBuf>,
     mcp_request: Option<String>,
@@ -54,15 +60,20 @@ struct Options {
 
 impl Options {
     fn parse() -> Result<Option<Self>> {
-        let mut args = std::env::args_os().skip(1);
+        Self::parse_args(std::env::args_os().skip(1))
+    }
+
+    fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Self>> {
         let mut options = Self::default();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => {
                     #[cfg(windows)]
-                    println!("openplayer-desktop [--adapter DXGI_INDEX] [MEDIA ... | URL]");
+                    println!(
+                        "openplayer-desktop [--adapter DXGI_INDEX] [MEDIA ... | URL] [PACKAGE.opplugin ...]"
+                    );
                     #[cfg(unix)]
-                    println!("openplayer-desktop [MEDIA ... | URL]");
+                    println!("openplayer-desktop [MEDIA ... | URL] [PACKAGE.opplugin ...]");
                     return Ok(None);
                 }
                 Some("--version" | "-V") => {
@@ -98,10 +109,43 @@ impl Options {
                         PathBuf::from(status),
                     )?);
                 }
+                Some("--market-url") => {
+                    let url = args.next().context("missing market URL")?;
+                    anyhow::ensure!(
+                        url.to_str()
+                            .is_some_and(|v| v.starts_with("openplayer://market/plugin/"))
+                            && args.next().is_none(),
+                        "invalid market arguments"
+                    );
+                    return Self::parse_args(std::iter::once(url));
+                }
+                Some("--market") => options.market = Some(String::new()),
+                Some(url) if url.starts_with("openplayer://") => {
+                    let id = url
+                        .strip_prefix("openplayer://market/plugin/")
+                        .context("invalid market URL")?;
+                    anyhow::ensure!(
+                        (1..=128).contains(&id.len())
+                            && id
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                        "invalid market plugin"
+                    );
+                    options.market = Some(id.into());
+                }
                 Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}"),
-                _ => options.media.push(PathBuf::from(arg)),
+                _ if plugin_open::is_package(arg.as_ref()) => options.packages.push(arg.into()),
+                _ => options.media.push(arg.into()),
             }
         }
+        anyhow::ensure!(
+            options.market.is_none()
+                || (options.media.is_empty()
+                    && options.packages.is_empty()
+                    && options.mcp_profile.is_none()
+                    && options.update_smoke.is_none()),
+            "market links cannot be combined with another action"
+        );
         if let Some(smoke) = &mut options.update_smoke {
             smoke.wait_for_playback = !options.media.is_empty();
         }
@@ -159,6 +203,22 @@ fn run_player() -> Result<()> {
     if options.mcp_profile.is_some() && _presence.is_none() {
         return Ok(());
     }
+    // Only a package-only invocation can be satisfied by another window.
+    // A normal media launch must still get its own playback queue.
+    let forward =
+        options.media.is_empty() && options.mcp_profile.is_none() && options.update_smoke.is_none();
+    let (_preview_server, preview_calls) = match plugin_open::route(
+        &controller::plugin_open_profile(),
+        if forward {
+            options.packages.as_slice()
+        } else {
+            &[]
+        },
+    ) {
+        Ok(None) => return Ok(()),
+        Ok(Some((server, calls))) => (Some(server), Some(calls)),
+        Err(_) => (None, None), // No IPC available: still open the local preview.
+    };
     let launch_error = Rc::new(RefCell::new(None));
     let result = launch_error.clone();
 
@@ -186,7 +246,6 @@ fn run_player() -> Result<()> {
             let paths: Vec<_> = urls
                 .iter()
                 .filter_map(|value| url::Url::parse(value).ok()?.to_file_path().ok())
-                .map(|path| path.to_string_lossy().into_owned())
                 .collect();
             if !paths.is_empty() {
                 let _ = tx.send(paths);
@@ -195,12 +254,20 @@ fn run_player() -> Result<()> {
         rx
     };
     app.run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        // A dropdown fits the viewport. Keep it on its existing swap chain.
+        gpui_base::set_popups_beyond_window(false, cx);
+        let controller = Controller::new(Vec::new());
+        let (bounds, display_id) = window_layout::placement::launch(
+            &controller.snapshot().layout,
+            stream.is_some() || startup_files.is_some(),
+            cx,
+        );
         let window = cx.open_window(
             WindowOptions {
                 // A visible video must retain its presentation cadence after focus changes.
                 inactive_frame_interval: None,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(bounds),
+                display_id,
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(gpui::WindowDecorations::Client),
                 #[cfg(target_os = "macos")]
@@ -216,6 +283,8 @@ fn run_player() -> Result<()> {
             move |window, cx| {
                 #[cfg(target_os = "macos")]
                 window.set_native_titlebar_visibility(false);
+                #[cfg(windows)]
+                window_corners::attach_player(window);
                 let main_id = gpui::Window::window_handle(window).window_id();
                 cx.on_window_closed(move |cx, id| {
                     if id == main_id {
@@ -223,7 +292,6 @@ fn run_player() -> Result<()> {
                     }
                 })
                 .detach();
-                let controller = Controller::new(Vec::new());
                 cx.new(|cx| {
                     let mut player = PlayerView::new(
                         options.adapter,
@@ -243,6 +311,15 @@ fn run_player() -> Result<()> {
                     } else if let Some(files) = startup_files {
                         player.open_files(files, false, cx);
                     }
+                    if let Some(id) = options.market {
+                        let owner = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |v, cx| v.open_market_link(id, cx));
+                        });
+                    }
+                    if !options.packages.is_empty() {
+                        player.preview_plugin_files(options.packages, cx);
+                    }
                     player
                 })
             },
@@ -252,23 +329,46 @@ fn run_player() -> Result<()> {
             let window = window.await;
             #[cfg(windows)]
             drop(preference);
-            if let Err(error) = window {
-                *result.borrow_mut() = Some(error);
-                cx.update(|app| app.quit());
-                return;
-            }
-            cx.update(|app| app.activate(true));
+            let handle = match window {
+                Ok(handle) => handle,
+                Err(error) => {
+                    *result.borrow_mut() = Some(error);
+                    cx.update(|app| app.quit());
+                    return;
+                }
+            };
+            cx.update(|app| {
+                app.activate(true);
+                if let Some(calls) = preview_calls {
+                    plugin_open::listen(handle, calls, app);
+                }
+            });
             #[cfg(target_os = "macos")]
-            if let Ok(handle) = window {
-                while let Some(paths) = opened_files.recv().await {
-                    if handle
-                        .update(cx, |view, _, cx| {
-                            view.playback(openplayer_core::PlaybackCommand::Open(paths), cx)
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
+            while let Some(paths) = opened_files.recv().await {
+                let (packages, media): (Vec<_>, Vec<_>) = paths
+                    .into_iter()
+                    .partition(|path| plugin_open::is_package(path));
+                if handle
+                    .update(cx, |view, _, cx| {
+                        if !media.is_empty() {
+                            // A mixed Finder drop must not replace a playing item.
+                            let files = media
+                                .into_iter()
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .collect();
+                            view.open_files(
+                                player_view::FileRequest::start(files),
+                                !packages.is_empty(),
+                                cx,
+                            );
+                        }
+                        if !packages.is_empty() {
+                            view.preview_plugin_files(packages, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
@@ -291,6 +391,29 @@ fn hwnd(window: &Window) -> Result<isize> {
     }
 }
 
+#[test]
+fn market_protocol_is_for_navigation_only() {
+    let parse = |args: &[&str]| Options::parse_args(args.iter().map(std::ffi::OsString::from));
+    let url = "openplayer://market/plugin/dev.example.blue";
+    assert_eq!(
+        parse(&["--market-url", url])
+            .unwrap()
+            .unwrap()
+            .market
+            .as_deref(),
+        Some("dev.example.blue")
+    );
+    for bad in [
+        "openplayer://install/plugin/id",
+        "openplayer://market/plugin/a?install=1",
+        "openplayer://market/plugin/../file",
+        "--help",
+        "foo.opplugin",
+    ] {
+        assert!(parse(&["--market-url", bad]).is_err());
+    }
+    assert!(parse(&["--market-url", url, "a.opplugin"]).is_err());
+}
 #[test]
 fn startup_routes_only_a_single_supported_stream() {
     let url = "https://example.org/media.mp4?part=1&lang=zh";

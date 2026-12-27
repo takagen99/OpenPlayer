@@ -22,6 +22,10 @@ impl SearchBox {
                     &mut view.settings_search
                 };
                 field.query = Query::new(text);
+                if !market {
+                    view.reset_confirmation();
+                    view.preferences.dirty.set(true);
+                }
                 cx.notify();
             }
         });
@@ -84,18 +88,40 @@ impl PlayerView {
                             &mut v.settings_search
                         };
                         *slot = SearchBox::new(market, cx);
+                        v.preferences.dirty.set(true);
                         slot.input.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                     })),
                 )
             })
     }
-    pub(super) fn clear_search_focus(
+    pub(super) fn focus_settings_search(&mut self, w: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.settings_search
+            .input
+            .update(cx, |input, cx| input.focus(w, cx));
+    }
+    pub(super) fn leave_settings_filter(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.clear_search_focus(w, cx) {
+            w.focus(&self.focus, cx);
+        } else if self.preferences.modified {
+            self.preferences.modified = false;
+        } else {
+            return false;
+        }
+        self.preferences.dirty.set(true);
+        cx.notify();
+        true
+    }
+    pub(in crate::player) fn clear_search_focus(
         &mut self,
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.ui.settings.is_none() {
+        if !self.settings_in(window) {
             return false;
         }
         let market = self.market_search.input.read(cx).is_focused(window);
@@ -146,4 +172,21 @@ pub(super) async fn probe_search_boxes(
     }
     eprintln!("CADENCE keyboard market=inspector settings=whms");
     Ok(())
+}
+
+pub(super) fn picker_search(
+    input: &Entity<AddressInput>,
+    placeholder: gpui::SharedString,
+    p: crate::player::theme::Palette,
+    cx: &Context<PlayerView>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(32.))
+        .px_2()
+        .rounded(px(8.))
+        .bg(p.control)
+        .child(icon("search", p.muted, 14.))
+        .child(input_field(input, Some(placeholder), p, cx))
 }

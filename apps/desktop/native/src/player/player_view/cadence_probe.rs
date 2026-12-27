@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use super::PlayerView;
 mod interaction;
 mod memory;
+pub(super) mod package_drop;
+pub(super) mod settings;
+mod shelf_scroll;
 use crate::player::{
     controller::Controller,
     theme,
@@ -68,7 +71,10 @@ fn probe_xemfg_cadence() -> Result<()> {
         .transpose()?
         .unwrap_or(1280);
     ensure!((320..=3840).contains(&w), "invalid probe width");
-    let startup = variant == "library-start";
+    let startup = matches!(
+        variant.as_str(),
+        "library-start" | "panel-idle" | "browser-reveal"
+    );
     let extent_width = if startup { w as f32 } else { 1280. };
     let meter = variant == "audio-meter";
     if meter {
@@ -254,8 +260,14 @@ async fn exercise(
         cx.notify();
         Ok(())
     })??;
+    if variant == "panel-idle" {
+        return super::plugins::probe_panel_open(window, cx).await;
+    }
     if variant == "library-start" {
         return super::plugins::probe_library_start(window, cx).await;
+    }
+    if variant == "browser-reveal" {
+        super::quick_open::probe_open_video(window, cx).await?;
     }
     let start = Instant::now();
     loop {
@@ -275,8 +287,58 @@ async fn exercise(
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
+    if variant == "browser-reveal" {
+        command(window, cx, "context", json!({"x": 240, "y": 120}))?;
+        let enabled = window.update(cx, |v, _, _| {
+            v.ui.context.as_ref().is_some_and(|menu| {
+                menu.items
+                    .iter()
+                    .any(|item| item.id == "openFileLocation" && !item.disabled)
+            })
+        })?;
+        ensure!(enabled, "missing context menu action");
+        eprintln!("browser playback ready, dispatching openFileLocation");
+        window.update(cx, |v, w, cx| {
+            v.send_in_window("contextItem", json!("openFileLocation"), w, cx)
+        })?;
+        let path = PathBuf::from(std::env::var_os("OPENPLAYER_BENCH_MEDIA").unwrap());
+        let selected = std::thread::spawn(move || {
+            (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                Controller::probe_explorer_selection(&path) == Some(true)
+            })
+        });
+        while !selected.is_finished() {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+        ensure!(
+            selected.join().unwrap(),
+            "wrong file or hidden Explorer tab"
+        );
+        return Ok(());
+    }
+    if variant == "panel-open" {
+        return super::plugins::probe_panel_open(window, cx).await;
+    }
+    if variant == "text-fields" {
+        return super::fields::probe::exercise(window, cx).await;
+    }
     if variant == "interaction" {
         return interaction::exercise(window, cx).await;
+    }
+    if variant == "settings-video" {
+        return settings::exercise(window, cx).await;
+    }
+    if variant == "package-drop" {
+        return package_drop::exercise(window, cx).await;
+    }
+    if variant == "shelf-scroll" {
+        return shelf_scroll::exercise(window, cx).await;
+    }
+    if variant == "ui-gallery" {
+        return PlayerView::probe_gallery(window, cx).await;
     }
     if variant == "memory" {
         return memory::exercise(window, cx).await;
@@ -409,8 +471,8 @@ async fn exercise(
                     mpv.get_property::<i64>("frame-drop-count"),
                     mpv.get_property::<i64>("decoder-frame-drop-count")
                 );
-                for line in report.lines(false).into_iter().take(2) {
-                    eprintln!("CADENCE {line}");
+                for [(key, value), (other, second)] in report.rows().into_iter().take(3) {
+                    eprintln!("CADENCE {key} {value}  {other} {second}");
                 }
                 Ok(())
             })??;
@@ -1179,8 +1241,8 @@ async fn rapid_switches(window: WindowHandle<PlayerView>, cx: &mut AsyncApp) -> 
                 .and_then(|renderer| renderer.report())
         })?
         .context("Missing GPU report")?;
-    for line in report.lines(false) {
-        eprintln!("CADENCE metrics {line}");
+    for [(key, value), (other, second)] in report.rows() {
+        eprintln!("CADENCE metrics {key} {value}  {other} {second}");
     }
     let first = first
         .effects

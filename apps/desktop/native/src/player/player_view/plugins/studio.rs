@@ -32,12 +32,12 @@ pub(super) const TINY: &str = "ggml-tiny-q5_1.bin";
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
-struct Options {
-    speech: bool,
+pub(super) struct Options {
+    pub(super) speech: bool,
     #[serde(rename = "sourceChosen")]
-    source_chosen: bool,
-    target: String,
-    language: String,
+    pub(super) source_chosen: bool,
+    pub(super) target: String,
+    pub(super) language: String,
     device: String,
     weights: String,
     // Old profiles could have stored the built-in service. Require a new explicit choice.
@@ -47,9 +47,9 @@ struct Options {
     model: String,
     #[serde(rename = "savedKey")]
     saved_key: bool,
-    bilingual: bool,
+    pub(super) bilingual: bool,
     #[serde(alias = "spacePunctuation")]
-    alternate: bool,
+    pub(super) alternate: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -73,6 +73,44 @@ pub(super) fn speech_service(m: &openplayer_plugin_sdk::PluginManifest) -> bool 
     m.runtime == Some(Runtime::Service)
         && m.permissions.contains(&Permission::AudioRead)
         && m.permissions.contains(&Permission::SubtitleWrite)
+}
+
+pub(super) fn options_for(
+    manifest: Option<&openplayer_plugin_sdk::PluginManifest>,
+    stored: Option<&str>,
+) -> Options {
+    let mut defaults = Options::default();
+    let mut alternate = false;
+    if let Some(m) = manifest {
+        for setting in &m.settings {
+            use openplayer_plugin_sdk::Binding;
+            match setting.binding {
+                Binding::Presentation => {
+                    alternate = true;
+                    defaults.alternate = setting.default == "true";
+                }
+                Binding::Suggestions => match setting.id.as_str() {
+                    "source" => defaults.language.clone_from(&setting.default),
+                    "target" => defaults.target.clone_from(&setting.default),
+                    "mode" => defaults.speech = setting.default == "speech",
+                    "dual" => defaults.bilingual = setting.default == "both",
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut config: Options = stored
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(defaults);
+    config.alternate &= alternate;
+    config
+}
+
+impl Studio {
+    pub(super) fn running(&self) -> bool {
+        self.live.is_some()
+    }
 }
 
 struct Live {
@@ -137,7 +175,7 @@ struct LanguageInput {
 #[derive(Default)]
 pub(super) struct Studio {
     pub(super) id: String,
-    config: Options,
+    pub(super) config: Options,
     secret: Option<String>,
     #[cfg(windows)]
     vault: Option<vault::Vault>,
@@ -220,7 +258,7 @@ impl Studio {
     }
 
     fn runtime(&self) -> Asset {
-        if self.config.device == "cpu" {
+        if cfg!(unix) || self.config.device == "cpu" {
             Asset::Cpu
         } else {
             Asset::Cuda
@@ -233,8 +271,20 @@ impl Studio {
             self.cuda
         }
     }
+    fn missing_dependency(&self) -> Option<&'static str> {
+        if !self.runtime_ready() {
+            return Some(if self.needs_msvc {
+                "needVc"
+            } else if self.runtime() == Asset::Cpu {
+                "missingCpu"
+            } else {
+                "missingCuda"
+            });
+        }
+        (!self.models.contains(&self.config.weights)).then_some("missingWeights")
+    }
     fn local_ready(&self) -> bool {
-        self.runtime_ready() && self.models.contains(&self.config.weights)
+        self.missing_dependency().is_none()
     }
     pub(super) fn stop(&mut self, clear: bool) {
         self.serial = self.serial.wrapping_add(1);
@@ -266,6 +316,7 @@ impl Studio {
         self.id.clear();
     }
 }
+#[cfg(any(windows, test))]
 fn runtime_dir(custom: &Path, backend: &str) -> PathBuf {
     let managed = custom.join(format!("{backend}-b5907"));
     if managed.join("whisper-cli.exe").is_file() {
@@ -273,6 +324,17 @@ fn runtime_dir(custom: &Path, backend: &str) -> PathBuf {
     } else {
         custom.join(backend)
     }
+}
+fn usable_weights(path: &Path, name: &str) -> bool {
+    let Ok(info) = path.metadata() else {
+        return false;
+    };
+    info.is_file()
+        && info.len() >= 1024 * 1024
+        && super::models::MODELS
+            .iter()
+            .find(|(file, _, _)| *file == name)
+            .is_none_or(|(_, size, _)| *size == info.len())
 }
 fn paths(storage: &Path) -> (PathBuf, PathBuf) {
     let bundled = std::env::current_exe()
@@ -584,6 +646,7 @@ impl PlayerView {
             || state.media.as_ref().map(|m| &m.name) != self.ui.media.as_ref().map(|m| &m.name)
         {
             studio.stop(true);
+            self.preferences.invalidate();
             studio.styled_track.clear();
             self.plugins.service_job = None;
             if state.incognito != self.ui.incognito {
@@ -603,38 +666,15 @@ impl PlayerView {
         cx.notify();
     }
     pub(super) fn prepare_studio(&mut self, id: &str, quick: bool, cx: &mut Context<Self>) {
+        self.preferences.invalidate();
         let studio = &mut self.plugins.studio;
         if studio.id != id {
             let stored = self.controller.plugin_preference(&format!("service:{id}"));
             self.plugins.model_transfer = None;
             studio.revoke();
             studio.id = id.into();
-            let mut defaults = Options::default();
             let manifest = self.plugins.registry.as_ref().and_then(|r| r.plugin(id));
-            let mut alternate = false;
-            if let Some(m) = manifest {
-                for setting in &m.settings {
-                    use openplayer_plugin_sdk::Binding;
-                    match setting.binding {
-                        Binding::Presentation => {
-                            alternate = true;
-                            defaults.alternate = setting.default == "true";
-                        }
-                        Binding::Suggestions => match setting.id.as_str() {
-                            "source" => defaults.language.clone_from(&setting.default),
-                            "target" => defaults.target.clone_from(&setting.default),
-                            "mode" => defaults.speech = setting.default == "speech",
-                            "dual" => defaults.bilingual = setting.default == "both",
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-            }
-            studio.config = stored
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(defaults);
-            studio.config.alternate &= alternate;
+            studio.config = options_for(manifest, stored.as_deref());
             #[cfg(windows)]
             {
                 let source = self
@@ -688,21 +728,33 @@ impl PlayerView {
         #[cfg(windows)]
         {
             s.needs_msvc = super::models::needs_msvc(&custom);
+            s.cpu = runtime_dir(&custom, "cpu")
+                .join("whisper-cli.exe")
+                .is_file()
+                || builtin.join("whisper-cli.exe").is_file();
+            s.cuda = runtime_dir(&custom, "cuda")
+                .join("whisper-cli.exe")
+                .is_file();
         }
-        s.cpu = runtime_dir(&custom, "cpu")
-            .join("whisper-cli.exe")
-            .is_file()
-            || builtin.join("whisper-cli.exe").is_file();
-        s.cuda = runtime_dir(&custom, "cuda")
-            .join("whisper-cli.exe")
-            .is_file();
+        #[cfg(unix)]
+        {
+            // The approved service contains Whisper. Only the model is a separate download.
+            s.cpu = true;
+            s.cuda = false;
+            if !(cfg!(target_os = "macos") && s.config.device == "metal") {
+                s.config.device = "cpu".into();
+            }
+        }
         s.models = [builtin, custom]
             .iter()
             .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
             .filter_map(|e| {
                 let name = e.file_name().to_str()?.to_owned();
-                (name.starts_with("ggml-") && name.ends_with(".bin") && name.len() < 100)
-                    .then_some(name)
+                (name.starts_with("ggml-")
+                    && name.ends_with(".bin")
+                    && name.len() < 100
+                    && usable_weights(&e.path(), &name))
+                .then_some(name)
             })
             .take(32)
             .collect();
@@ -721,6 +773,7 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) {
         let Some(key) = value[0].as_str() else { return };
+        self.preferences.invalidate();
         let mut val = value[1].as_str().unwrap_or_default();
         let s = &mut self.plugins.studio;
         let id = s.id.clone();
@@ -1031,7 +1084,9 @@ impl PlayerView {
                 "{}",
                 self.ui.label("studio.speechSource")
             );
-            ensure!(s.local_ready(), "{}", self.ui.label("studio.missingModel"));
+            if let Some(reason) = s.missing_dependency() {
+                anyhow::bail!("{}", self.ui.label(&format!("studio.{reason}")));
+            }
         } else {
             ensure!(
                 perms.contains(&Permission::SubtitleRead) && track.1 > 0,
@@ -1573,6 +1628,7 @@ impl PlayerView {
             options.insert("model".into(), cfg.model.clone());
         }
         if cfg.speech {
+            #[cfg(windows)]
             let runtime = if cfg.device == "cpu" {
                 let cpu = runtime_dir(&custom, "cpu");
                 if cpu.join("whisper-cli.exe").is_file() {
@@ -1583,11 +1639,14 @@ impl PlayerView {
             } else {
                 runtime_dir(&custom, "cuda")
             };
-            let weights = if custom.join(&cfg.weights).is_file() {
+            let weights = if usable_weights(&custom.join(&cfg.weights), &cfg.weights) {
                 custom.join(&cfg.weights)
             } else {
                 builtin.join(&cfg.weights)
             };
+            #[cfg(unix)]
+            options.insert("whisper".into(), "builtin".into());
+            #[cfg(windows)]
             options.insert(
                 "whisper".into(),
                 runtime
@@ -1608,8 +1667,10 @@ impl PlayerView {
                     .context("CUDA device unavailable")?
                     .cuda_ordinal
                     .to_string(),
+                #[cfg(target_os = "macos")]
+                "metal" => "metal".into(),
                 #[cfg(not(windows))]
-                _ => anyhow::bail!("CUDA unavailable"),
+                _ => anyhow::bail!("Unsupported speech device"),
             };
             options.insert("device".into(), device);
             options.insert("language".into(), cfg.language.clone());
@@ -1726,34 +1787,29 @@ impl PlayerView {
             })
             && let SettingWidget::Choices { items } = &f.widget
         {
-            let zh = crate::player::locale::resolve_language(&self.ui.language) == "zh-CN";
+            let language = crate::player::locale::resolve_language(&self.ui.language);
             return items
                 .iter()
-                .map(|i| (i.value.as_str(), i.label.get(zh)))
+                .map(|i| (i.value.as_str(), i.label.for_locale(language)))
                 .collect();
         }
         // API 2 packages without a field declaration.
-        let zh = crate::player::locale::resolve_language(&self.ui.language) == "zh-CN";
+        let label = |key| crate::player::locale::label(&self.ui.language, key);
         if key == "mode" {
-            if zh {
-                vec![("track", "当前文字字幕"), ("speech", "本地语音识别")]
-            } else {
-                vec![
-                    ("track", "Current text track"),
-                    ("speech", "Local recognition"),
-                ]
-            }
+            vec![
+                ("track", label("studio.track")),
+                ("speech", label("studio.local")),
+            ]
         } else if key == "dual" {
-            if zh {
-                vec![("both", "双语显示"), ("translated", "仅译文")]
-            } else {
-                vec![("both", "Bilingual"), ("translated", "Translation only")]
-            }
+            vec![
+                ("both", label("studio.dual")),
+                ("translated", label("studio.single")),
+            ]
         } else if key == "target" {
             TARGETS.to_vec()
         } else {
             vec![
-                ("auto", "Auto"),
+                ("auto", label("studio.auto")),
                 ("en", "English"),
                 ("zh", "中文"),
                 ("ja", "日本語"),
@@ -1761,9 +1817,173 @@ impl PlayerView {
             ]
         }
     }
+    fn studio_menu(
+        &self,
+        key: &'static str,
+        quick: bool,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        use super::super::controls::{Choice, ChoiceMenu, Skin};
+        let s = &self.plugins.studio;
+        let cfg = &s.config;
+        let p = self.palette;
+        let lang = crate::player::locale::resolve_language(&self.ui.language);
+        let info = self
+            .plugins
+            .registry
+            .as_ref()
+            .and_then(|r| r.plugin(&s.id))
+            .and_then(|m| m.settings_ui.as_ref())
+            .and_then(|ui| ui.field(key));
+        let (title, value) = match key {
+            "mode" => ("input", if cfg.speech { "speech" } else { "track" }),
+            "source" => ("spoken", cfg.language.as_str()),
+            "weights" => ("weights", cfg.weights.as_str()),
+            _ => ("translation", cfg.target.as_str()),
+        };
+        let label = self.ui.label(&format!("studio.{title}"));
+        let mut options = Vec::new();
+        let mut values = Vec::new();
+        if key == "weights" {
+            for name in &s.models {
+                values.push(name.clone());
+                options.push(Choice::new(model_label(name)));
+            }
+        } else {
+            if key == "target" && cfg.speech {
+                values.push("off".to_owned());
+                options.push(Choice::new(self.ui.label("studio.off")));
+            }
+            for (code, name) in self.suggestions(key) {
+                if values.iter().any(|v| v == code) {
+                    continue;
+                }
+                let mut choice = Choice::new(name.to_owned());
+                if key == "mode" {
+                    let speech = code == "speech";
+                    choice = choice
+                        .icon(if speech { "waveform" } else { "subtitles" })
+                        .description(self.ui.label(if speech {
+                            "preferences.speechHelp"
+                        } else {
+                            "preferences.trackHelp"
+                        }));
+                }
+                values.push(code.to_owned());
+                options.push(choice.annotated(info, code, lang));
+            }
+        }
+        if !value.is_empty() && !values.iter().any(|v| v == value) {
+            values.push(value.to_owned());
+            options.push(Choice::new(value.to_owned()));
+        }
+        let selected = values.iter().position(|v| v == value).unwrap_or_default();
+        let menu = ChoiceMenu::new(
+            item_id(
+                if quick {
+                    "quick-studio"
+                } else {
+                    "studio-field"
+                },
+                key,
+            ),
+            label.clone(),
+            options,
+            selected,
+            (&self.ui, p),
+            cx,
+            move |v, index, _, cx| {
+                if let Some(code) = values.get(index) {
+                    v.studio_command(&json!([key, code]), cx);
+                }
+            },
+        )
+        .skin(Skin::from_field(info))
+        .width(if quick { 154. } else { 188. })
+        .disabled(disabled || self.plugins.busy);
+        let title = div()
+            .id(item_id("studio-label", key))
+            .min_w_0()
+            .flex_1()
+            .text_size(px(13.))
+            .child(label)
+            .when_some(
+                info.and_then(|i| i.help.as_ref())
+                    .map(|h| h.for_locale(lang).to_owned().into())
+                    .or_else(|| super::super::controls::subtitle_hint(&self.ui, key)),
+                |d, h| crate::player::widgets::tooltip(d, h, p),
+            );
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_w_0()
+            .child(title)
+            .child(menu)
+    }
+
+    fn studio_toggle(
+        &self,
+        op: &'static str,
+        field: &str,
+        label: &str,
+        checked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        use super::super::controls::{Skin, Toggle};
+        let p = self.palette;
+        let info = self
+            .plugins
+            .registry
+            .as_ref()
+            .and_then(|r| r.plugin(&self.plugins.studio.id))
+            .and_then(|m| m.settings_ui.as_ref())
+            .and_then(|ui| ui.field(field));
+        let lang = crate::player::locale::resolve_language(&self.ui.language);
+        let title = div()
+            .id(item_id("studio-help", field))
+            .flex_1()
+            .min_w_0()
+            .text_size(px(13.))
+            .child(label.to_owned())
+            .when_some(
+                info.and_then(|i| i.help.as_ref())
+                    .map(|h| h.for_locale(lang).to_owned().into())
+                    .or_else(|| super::super::controls::subtitle_hint(&self.ui, field)),
+                |d, h| crate::player::widgets::tooltip(d, h, p),
+            );
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_h(px(35.))
+            .child(title)
+            .child(
+                Toggle::new(
+                    item_id("studio-toggle", field),
+                    label.to_owned(),
+                    checked,
+                    p,
+                    cx,
+                    move |v, on, _, cx| {
+                        let value = match (op, on) {
+                            ("dual", true) => "both",
+                            ("dual", false) => "translated",
+                            (_, true) => "true",
+                            (_, false) => "false",
+                        };
+                        v.studio_command(&json!([op, value]), cx);
+                    },
+                )
+                .skin(Skin::from_field(info))
+                .disabled(self.plugins.busy),
+            )
+    }
     pub(super) fn studio_quick(&self, cx: &Context<Self>) -> Div {
-        let targets = self.suggestions("target");
-        let langs = self.suggestions("source");
         let s = &self.plugins.studio;
         let cfg = &s.config;
         let p = self.palette;
@@ -1790,8 +2010,10 @@ impl PlayerView {
                 s.cues.len(),
                 tr("cues")
             )
-        } else if cfg.speech && !s.local_ready() {
-            tr("missingModel")
+        } else if cfg.speech
+            && let Some(reason) = s.missing_dependency()
+        {
+            tr(reason)
         } else if cfg.target != "off" && cfg.endpoint.is_empty() {
             tr("required")
         } else {
@@ -1819,57 +2041,79 @@ impl PlayerView {
                         .child(s.notice.clone()),
                 )
             })
-            .child(
-                row().children(
-                    self.suggestions("mode")
-                        .into_iter()
-                        .map(|(v, name)| b("mode", v, name.into(), cfg.speech == (v == "speech"))),
-                ),
-            );
+            .child(self.studio_menu("mode", true, false, cx));
         if cfg.speech {
-            panel =
-                panel.child(
-                    row()
-                        .child(label(tr("spoken")))
-                        .children(langs.iter().map(|&(code, name)| {
-                            b("source", code, name.into(), cfg.language == code)
-                        }))
-                        .when(!langs.iter().any(|i| i.0 == cfg.language), |d| {
-                            d.child(b("source", &cfg.language, cfg.language.clone(), true))
-                        }),
-                );
-            if !s.models.is_empty() {
-                panel = panel.child(
-                    row().child(label(tr("weights"))).children(
-                        s.models
-                            .iter()
-                            .map(|m| b("weights", m, model_label(m), cfg.weights == *m)),
+            let runtime = if s.runtime() == Asset::Cpu {
+                "CPU"
+            } else {
+                "CUDA"
+            };
+            let model_ready = s.models.contains(&cfg.weights);
+            let status = crate::player::widgets::status_line;
+            panel = panel
+                .child(status(
+                    p,
+                    tr("engine"),
+                    format!(
+                        "{runtime} · {}",
+                        tr(if s.runtime_ready() {
+                            "ready"
+                        } else {
+                            "unconfigured"
+                        })
                     ),
-                );
+                    !s.runtime_ready(),
+                ))
+                .child(crate::player::widgets::status_line(
+                    p,
+                    tr("weights"),
+                    if model_ready {
+                        model_label(&cfg.weights)
+                    } else {
+                        tr("missingWeights")
+                    },
+                    !model_ready,
+                ));
+            #[cfg(windows)]
+            if !live {
+                if let Some(t) = self.plugins.model_transfer.as_ref() {
+                    panel = panel.child(crate::player::widgets::download_progress(&t.progress, p));
+                    if t.progress.fraction() < 1. {
+                        panel = panel.child(b("cancelModel", "", tr("cancel"), false));
+                    }
+                } else if !s.runtime_ready() {
+                    panel = panel.child(
+                        row()
+                            .child(if s.needs_msvc {
+                                b("msvc", "", tr("getVc"), true)
+                            } else {
+                                b(
+                                    "runtime",
+                                    "",
+                                    tr(if s.runtime() == Asset::Cpu {
+                                        "installCpu"
+                                    } else {
+                                        "installCuda"
+                                    }),
+                                    true,
+                                )
+                            })
+                            .when(s.runtime() != Asset::Cpu && s.cpu, |r| {
+                                r.child(b("device", "cpu", tr("useCpu"), false))
+                            }),
+                    );
+                }
+            }
+            panel = panel.child(self.studio_menu("source", true, false, cx));
+            if !s.models.is_empty() {
+                panel = panel.child(self.studio_menu("weights", true, false, cx));
             }
         }
-        panel.child(
-            row()
-                .child(label(tr("translation")))
-                .when(cfg.speech, |r| {
-                    r.child(b("target", "off", tr("off"), cfg.target == "off"))
-                })
-                .children(
-                    targets
-                        .iter()
-                        .map(|&(code, name)| b("target", code, name.into(), cfg.target == code)),
-                )
-                .when(
-                    cfg.target != "off" && !targets.iter().any(|t| t.0 == cfg.target),
-                    |r| r.child(b("target", &cfg.target, cfg.target.clone(), true)),
-                ),
-        )
+        panel.child(self.studio_menu("target", true, false, cx))
     }
     pub(super) fn studio_page(&self, cx: &Context<Self>) -> Div {
         let ui = &self.ui;
         let p = self.palette;
-        let targets = self.suggestions("target");
-        let langs = self.suggestions("source");
         let s = &self.plugins.studio;
         let cfg = &s.config;
         let running = s.live.is_some();
@@ -1961,7 +2205,7 @@ impl PlayerView {
             .and_then(|r| r.plugin(&s.id))
             .map(|m| {
                 m.name
-                    .get(crate::player::locale::resolve_language(&ui.language) == "zh-CN")
+                    .for_locale(crate::player::locale::resolve_language(&ui.language))
                     .to_owned()
             })
             .unwrap_or_default();
@@ -2010,17 +2254,7 @@ impl PlayerView {
                         .child(s.notice.clone()),
                 )
             })
-            .child(section(tr("input")).child(row().children(
-                self.suggestions("mode").into_iter().map(|(v, name)| {
-                    button(
-                        "mode",
-                        v,
-                        name.into(),
-                        cfg.speech == (v == "speech"),
-                        !running,
-                    )
-                }),
-            )));
+            .child(self.studio_menu("mode", false, running, cx));
         if cfg.speech {
             let idle = !running && self.plugins.model_transfer.is_none();
             let gpu = row().child(button(
@@ -2028,6 +2262,14 @@ impl PlayerView {
                 "cpu",
                 "CPU".into(),
                 cfg.device == "cpu",
+                idle,
+            ));
+            #[cfg(target_os = "macos")]
+            let gpu = gpu.child(button(
+                "device",
+                "metal",
+                "Metal".into(),
+                cfg.device == "metal",
                 idle,
             ));
             #[cfg(windows)]
@@ -2110,12 +2352,11 @@ impl PlayerView {
                             )))
                         }
                     })
-                    .child(note(tr("weights")))
+                    .when(!s.models.is_empty(), |d| {
+                        d.child(self.studio_menu("weights", false, !idle, cx))
+                    })
                     .child(
                         row()
-                            .children(s.models.iter().map(|m| {
-                                button("weights", m, model_label(m), cfg.weights == *m, idle)
-                            }))
                             .child(button("folder", "", tr("folder"), false, true))
                             .child(button("refresh", "", tr("refresh"), false, !running)),
                     )
@@ -2162,27 +2403,14 @@ impl PlayerView {
                             )
                         })
                     })
-                    .child(note(tr("spoken")))
-                    .child(
-                        row()
-                            .children(langs.iter().map(|&(v, name)| {
-                                button("source", v, name.into(), cfg.language == v, !running)
-                            }))
-                            .child({
-                                let other = !langs.iter().any(|i| i.0 == cfg.language);
-                                button(
-                                    "customLanguage",
-                                    "source",
-                                    if other {
-                                        cfg.language.to_uppercase()
-                                    } else {
-                                        tr("otherLanguage")
-                                    },
-                                    other,
-                                    !running,
-                                )
-                            }),
-                    )
+                    .child(self.studio_menu("source", false, running, cx))
+                    .child(row().child(button(
+                        "customLanguage",
+                        "source",
+                        tr("otherLanguage"),
+                        false,
+                        !running,
+                    )))
                     .when_some(
                         s.language_input.as_ref().filter(|e| e.source),
                         |d, input| d.child(language_field(input)),
@@ -2199,55 +2427,35 @@ impl PlayerView {
                     ),
             );
         }
-        let mut translation =
-            section(tr("translation"))
-                .child(
-                    row()
-                        .when(cfg.speech, |d| {
-                            d.child(button(
-                                "target",
-                                "off",
-                                tr("off"),
-                                cfg.target == "off",
-                                !running,
-                            ))
-                        })
-                        .children(targets.iter().map(|&(v, n)| {
-                            button("target", v, n.into(), cfg.target == v, !running)
-                        }))
-                        .child({
-                            let other =
-                                cfg.target != "off" && !targets.iter().any(|t| t.0 == cfg.target);
-                            button(
-                                "customLanguage",
-                                "target",
-                                if other {
-                                    cfg.target.clone()
-                                } else {
-                                    tr("customTarget")
-                                },
-                                other,
-                                !running,
-                            )
-                        }),
-                )
-                .when_some(
-                    s.language_input.as_ref().filter(|e| !e.source),
-                    |d, input| d.child(language_field(input)),
-                );
-        if translating {
-            translation = translation.child(
-                row()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child(tr("layout")),
-                    )
-                    .children(self.suggestions("dual").into_iter().map(|(v, name)| {
-                        button("dual", v, name.into(), cfg.bilingual == (v == "both"), true)
-                    })),
+        let mut translation = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(p.card)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(14.))
+            .child(self.studio_menu("target", false, running, cx))
+            .child(row().child(button(
+                "customLanguage",
+                "target",
+                tr("customTarget"),
+                false,
+                !running,
+            )))
+            .when_some(
+                s.language_input.as_ref().filter(|e| !e.source),
+                |d, input| d.child(language_field(input)),
             );
+        if translating {
+            translation = translation.child(self.studio_toggle(
+                "dual",
+                "dual",
+                &self.ui.label("preferences.dual"),
+                cfg.bilingual,
+                cx,
+            ));
         }
         if let Some(field) = self
             .plugins
@@ -2262,14 +2470,14 @@ impl PlayerView {
         {
             let label = field
                 .label
-                .get(crate::player::locale::resolve_language(&ui.language) == "zh-CN");
-            translation = translation.child(row().child(button(
+                .for_locale(crate::player::locale::resolve_language(&ui.language));
+            translation = translation.child(self.studio_toggle(
                 "presentation",
-                if cfg.alternate { "false" } else { "true" },
-                label.into(),
+                &field.id,
+                label,
                 cfg.alternate,
-                true,
-            )));
+                cx,
+            ));
         }
         page = page.child(translation);
         if translating {
@@ -2514,10 +2722,12 @@ pub(in crate::player::player_view) async fn probe_studio(
         let Some(package) = std::env::var_os(var) else {
             continue;
         };
-        window.update(cx, |v, _, cx| v.preview_package(package.into(), cx))?;
+        window.update(cx, |v, _, cx| {
+            v.preview_plugin_files(vec![package.into()], cx)
+        })?;
         for action in ["preview", "import"] {
             let t = Instant::now();
-            while window.update(cx, |v, _, _| v.plugins.busy)? {
+            while window.update(cx, |v, _, _| v.plugins.busy || v.checking_packages())? {
                 delay(cx).await;
                 ensure!(t.elapsed() < Duration::from_secs(10), "Package timeout");
             }
@@ -2529,13 +2739,14 @@ pub(in crate::player::player_view) async fn probe_studio(
                 );
                 if action == "preview" {
                     ensure!(reg.plugin(id).is_none(), "Preview installed a plugin");
-                    v.send("center", json!(["import", ""]), cx);
+                    v.install_reviewed_packages(cx);
                 } else {
                     ensure!(
                         reg.plugin(id).is_some(),
                         "Package failed {:?}",
                         v.plugins.message
                     );
+                    v.close_package_review(cx);
                 }
                 Ok(())
             })??;
@@ -3416,15 +3627,18 @@ pub(in crate::player::player_view) async fn probe_studio(
 mod tests {
     use super::*;
     #[test]
+    #[cfg(windows)]
     fn model_and_device_require_independent_downloads() {
         let mut s = Studio::default();
         assert!(!s.local_ready());
+        assert_eq!(s.missing_dependency(), Some("missingCpu"));
         s.models.push(TINY.into());
         assert!(!s.local_ready());
         s.cpu = true;
         assert!(s.local_ready());
         s.config.device = "first-gpu".into();
         assert!(!s.local_ready());
+        assert_eq!(s.missing_dependency(), Some("missingCuda"));
         s.cuda = true;
         s.cpu = false;
         assert!(s.local_ready());
@@ -3433,6 +3647,35 @@ mod tests {
         s.config.weights = "ggml-large-v3.bin".into();
         assert!(!s.local_ready());
         assert!(s.runtime_ready());
+        assert_eq!(s.missing_dependency(), Some("missingWeights"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_recognizer_needs_only_model_weights() {
+        let mut studio = Studio {
+            cpu: true,
+            ..Default::default()
+        };
+        assert_eq!(studio.missing_dependency(), Some("missingWeights"));
+        studio.models.push(TINY.into());
+        assert!(studio.local_ready());
+        studio.config.device = "metal".into();
+        assert!(studio.local_ready());
+    }
+
+    #[test]
+    fn partial_speech_models_do_not_shadow_installed_weights() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(TINY);
+        let file = std::fs::File::create(&path)?;
+        file.set_len(126_976)?;
+        assert!(!usable_weights(&path, TINY));
+        file.set_len(super::super::models::MODELS[0].1 - 1)?;
+        assert!(!usable_weights(&path, TINY));
+        file.set_len(super::super::models::MODELS[0].1)?;
+        assert!(usable_weights(&path, TINY));
+        Ok(())
     }
 
     #[test]

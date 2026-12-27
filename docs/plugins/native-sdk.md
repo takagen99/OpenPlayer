@@ -1,6 +1,61 @@
 # Rust plugin SDK 3
 
-This guide describes the local SDK 3.4.0 development build. For native GPU interpolation, see the [video provider contract](video-providers.md#interpolation-providers-in-33). Select `API_VERSION_3` explicitly for API 3 packages. `API_VERSION` is 2, and API 2 packages have no AI tool access. When updating Rust source that constructs a manifest or view response with a struct literal, supply the new fields or append `..Default::default()`.
+[Marketplace submission, preview images and the host-managed cache](marketplace.md)
+
+This guide describes the local SDK 3 development build. For native GPU interpolation, see the [video provider contract](video-providers.md#interpolation-providers-in-33). Select `API_VERSION_3` explicitly for API 3 packages. `API_VERSION` is 2, and API 2 packages have no AI tool access. When updating Rust source that constructs a manifest or view response with a struct literal, supply the new fields or append `..Default::default()`.
+
+## Licensing
+
+The SDK crate in OpenPlayer 3.6.0 uses [GPL-3.0-only](../../LICENSE), as does the host. The [original MIT notice](../../NOTICE) remains with earlier contributions. When distributing a plugin that incorporates SDK code, check the terms for the combined work, including source availability and third-party licenses. An entry in the plugin catalog does not grant a license to redistribute external models, drivers or vendor libraries.
+
+## Platform compatibility
+
+OpenPlayer 3.6 accepts an optional `platforms` array in API 2 and API 3 manifests. For example, `"platforms": ["macos-x64", "macos-arm64"]` restricts a Wasm package to macOS. Use each target at most once, with the exact spelling shown below.
+
+| OS | x64 | ARM64 |
+| --- | --- | --- |
+| Windows | `windows-x64` | `windows-arm64` |
+| macOS | `macos-x64` | `macos-arm64` |
+| Linux | `linux-x64` | `linux-arm64` |
+
+Omit `platforms` to support every target allowed by the runtime. The SDK omits an empty list when serializing. `manifest.supports_platform("linux-x64")` checks both the declared targets and runtime limits. Native DLLs and legacy services require Windows x64. Services can opt into explicit Linux and macOS targets with matching [service modules](services.md). Hosts before 3.6 reject the new key. Set `minimumHostVersion` to at least `3.6.0` for API 3 packages that declare it.
+
+## Localized manifest text
+
+OpenPlayer 3.6 accepts one or more translations per [`LocalizedText`](../../crates/openplayer-plugin-sdk/src/manifest.rs) in API 2 and API 3 packages. Each name, description, action label, setting label, video tooltip and tool description can supply a different set of translations. For example, a plugin can declare `"name": {"ja":"字幕"}` and an action can declare `"label": {"en":"Open","zhCn":"打开","zhHant":"開啟","ja":"開く"}`.
+
+| JSON key | Player locale |
+| --- | --- |
+| `en` | `en-US` |
+| `zhCn` | `zh-CN` |
+| `zhHant` | `zh-Hant` |
+| `ja` | `ja-JP` |
+| `ko` | `ko-KR` |
+| `es` | `es-ES` |
+| `ptBr` | `pt-BR` |
+| `fr` | `fr-FR` |
+| `de` | `de-DE` |
+
+`text.for_locale("zh-Hant")` first looks for `zhHant`, then `zhCn`. Simplified Chinese uses the reverse order. Other locales look for their exact key. If a match is unavailable, the first translation in table order wins, regardless of JSON key order. `text.translations()` iterates only supplied values in that same order. `VideoSetting::control_for_locale` resolves labels and tooltips independently. For a select or segmented control, supply one `localizedOptions` entry per base option in the same order. Each entry is a `LocalizedText`. Option names must remain distinct in every language. Without this array, both Chinese scripts use `zhOptions` when supplied.
+
+Omit unavailable translations. The manifest validator rejects unknown keys, empty objects, blank strings and control characters. Each translation can use up to 256 UTF-8 bytes, or 768 for the plugin description and 512 for native video labels and tooltips.
+
+`LocalizedText::new(en, zh_cn)` keeps the original two-key JSON shape. `get(false)` and `get(true)` select English and Simplified Chinese respectively with the same fallback rules. When constructing a value in Rust, use `LocalizedText { fr: "Ouvrir".into(), ..Default::default() }` to omit the other keys. Hosts before 3.6 require both `en` and `zhCn` and reject extra keys. For an API 3 package that uses the extended format, set `minimumHostVersion` to at least `3.6.0`.
+
+### Responding to language changes in Wasm views
+
+To receive the current UI language in a [view request](../../crates/openplayer-plugin-sdk/src/view.rs), set `localized` on each participating `openView` action. Its view requires a minimum host of 3.6.0 and the existing `nativeView` permission.
+
+~~~json
+{
+  "type": "openView",
+  "view": { "minimumHostVersion": "3.6.0", "localized": true }
+}
+~~~
+
+Use `label.for_locale(request.language())` for manifest text. A guest with its own translation table can use `request.language_index()` as the zero-based index in the table above. When the UI language changes, handle `ViewEvent::LanguageChanged` by returning the current view with translated text. Keep field IDs and user input stable. Treat this as a read-only refresh and avoid starting commands or saving preferences. The host can combine several changes while the view is busy.
+
+Views that omit `localized` continue to receive the original `chinese` flag without a `locale` field or language change events. The flag is true for both Chinese scripts. Without a locale, `request.language()` returns `zh-CN` or `en-US` according to that flag.
 
 ## API 3 manifests and tools
 
@@ -17,7 +72,7 @@ Every API 3 manifest declares `"apiVersion": 3`, a stable 3.x `minimumHostVersio
 
 For `"supported": true`, supply a relative `ai.skill` such as `SKILL.md` or `skills/example/SKILL.md` and at least one tool. The guide must be a single nonempty UTF-8 Markdown file up to 64 KiB. Use forward slashes and portable directory names. Links through the filesystem, parent components, script attachments and undeclared ZIP entries are rejected. Installation, activation and permission to share content with an assistant are separate decisions. A guide never authorizes access. The host must withdraw tools and guides on disable, revocation or uninstall.
 
-The [tool contract](../../crates/openplayer-plugin-sdk/src/tools.rs) supports up to 32 entries each in `tools`, `provides` and `requires`. Use lowercase IDs with dot-separated segments starting with a letter. Digits and hyphens are allowed after the initial letter. A tool has a unique `id`, a declared `action` ID, bilingual `description`, `permissions`, `inputSchema`, `outputSchema` and 1–8 examples with `input` and `output`. Include the action permission and any other permissions needed by that tool. Every permission must appear in the package manifest.
+The [tool contract](../../crates/openplayer-plugin-sdk/src/tools.rs) supports up to 32 entries each in `tools`, `provides` and `requires`. Use lowercase IDs with dot-separated segments starting with a letter. Digits and hyphens are allowed after the initial letter. A tool has a unique `id`, a declared `action` ID, localized `description`, `permissions`, `inputSchema`, `outputSchema` and 1–8 examples with `input` and `output`. Include the action permission and any other permissions needed by that tool. Every permission must appear in the package manifest.
 
 Both schemas are closed JSON objects. Supply `type: "object"`, `properties` and `additionalProperties: false`. List mandatory fields in `required`. Field types include `boolean`, `number`, `integer`, `string` (optional `enum` and `maxLength`), `array` (required `items`, optional `maxItems`) and nested closed objects. The [validator](../../crates/openplayer-plugin-sdk/src/tool_schema.rs) limits depth to eight levels below the root, properties to 64 per object, strings to 65,536 characters, arrays to 512 items and each encoded input or output to 256 KiB. It rejects unknown keywords and references.
 
@@ -29,9 +84,34 @@ Each provider declares a `capability`, interface `version` and local `tool`. A c
 
 The [page model](../../crates/openplayer-plugin-sdk/src/pages.rs) supports a virtual list, a grid with 1–16 requested columns or a responsive poster grid. The host reduces the number of columns in narrow sidebars. Return a single `Component::Page { page }` with `nativeView`. Supply the page ID, title, layout, zero-based offset, total count and up to 256 visible items. Each item has a unique click ID across the view, title and optional detail, image handle and child page ID. An item sends its child page ID in `ViewEvent::Click` if provided, otherwise its own ID. Use ordinary buttons for back, previous and next, and return the requested window. A `PageRequest` specifies the exact window to validate.
 
+### Native forms and actions in SDK 3.5
+
+Declare API 3, `nativeView`, `minimumHostVersion: "3.5.0"` on both the plugin and its `openView` view. Existing views keep their schema. The new components grant no media, network, credential, storage or export access. The host validates the response and checks each resulting command against the existing permissions.
+
+| Component | Behavior |
+| --- | --- |
+| `FormScope { id }` | Change the opaque ID when switching records. Keep it stable across refreshes so a slow response cannot replace a newer edit. Do not use a credential or full path. |
+| `Search { id, label, value, submit, clear }` | Enter or the search button sends a single `Click` with the submit ID. The optional clear ID is a separate action. Do not redeclare either as a button. Typing stays in the host. |
+| `TextArea { id, label, value }` | Use for plain multiline text such as descriptions. Keep addresses single-line. Credentials still belong in a host-managed secret field. |
+| `FieldError { field, message }` | Attach a localized message to a field. A click can return only errors referencing submitted fields, without a command or save. Never echo credentials or signed URLs. |
+| `IconTabs { items, active }` | Two to five tabs with unique click IDs, localized labels and approved theme icons. The active index is zero-based. |
+| `TimeRange { start, end, submit, duration_ms, minimum_ms }` | Reference two existing input IDs and a button or footer action. In JSON use `durationMs` and `minimumMs`. Validation is local. Check the range again when executing an export. |
+| `ActionBar { items }` | One to four actions and at most one primary. Use `disabledReason` for unavailable actions. Keep the primary and cancel controls reachable in short windows. |
+
+The host handles focus, IME and editing. Tab and Shift+Tab move between fields. Escape leaves a field before dismissing its panel. A number can be typed or stepped. Color accepts `#RRGGBB`. Dragging previews locally and commits on release. Avoid network calls from the render path and per-frame guest polling. Use a known percentage only for measured progress. Buttons in a busy view must not retain active feedback.
+
+The [offline UI Gallery](../../tools/plugin-cli/examples/ui-gallery/src/lib.rs) 3.5.1 runs on hosts from 3.5.0. It uses only `nativeView`. The bilingual sample exercises 18 of the 19 component variants, all 11 widgets and the four page layouts (list, grid, posters and landscape). The remaining component, `SessionRow`, needs a real video session. Test it with Multi-stream Wall using the [Windows probes](../architecture/regression-checks.md#35-native-plugin-cards-on-windows). Run the following from the repository root with the Wasm target installed.
+
+```sh
+cargo test --locked --manifest-path tools/plugin-cli/examples/ui-gallery/Cargo.toml
+cargo run --locked -p openplayer-plugin -- package tools/plugin-cli/examples/ui-gallery target/gallery
+```
+
+Install the resulting `example.ui.gallery.opplugin` in a development profile. Open **UI Gallery** from the player menu. Click a cover for details, then double-click it to simulate playback. The demo leaves the real player alone. Change the layout and density, resize the window and test scrolling over a row. Submit an empty description, type during a refresh, enter an out-of-range number, filter the profile list and reverse the range endpoints. Verify both languages and reduced motion. This fixture is excluded from the player installer and plugin catalog.
+
 ### Panel background opacity in 3.1
 
-In-player plugin panels inherit **Settings → Appearance → Background opacity for playback controls and plugin panels** (54% by default). All official plugins must omit the top-level manifest field `panelOpacity` so users can adjust them together.
+In-player plugin panels inherit **Settings → Appearance → Background opacity for playback controls and plugin panels** (70% by default). All official plugins must omit the top-level manifest field `panelOpacity` so users can adjust them together.
 
 Third-party plugins should inherit the setting unless a panel needs a fixed background for readability. For a fixed 75% background, add `"panelOpacity": 0.75` at the manifest root and set `minimumHostVersion` to `"3.1.0"` or later. The [manifest validator](../../crates/openplayer-plugin-sdk/src/manifest.rs) accepts numbers from `0` (transparent) through `1` (opaque), inclusive. The override requires no additional permission.
 
@@ -43,7 +123,13 @@ Declare `nativeView` and set `minimumHostVersion` to `"3.1.0"` in the API 3 mani
 
 Return `PageLayout::Posters { density }` with an explicit `PosterDensity` value, for example `{"type":"posters","density":"standard"}`. Choose `comfortable`, `standard` or `compact` for progressively smaller posters. The [renderer](../../apps/desktop/native/src/player/player_view/plugins/views/panel.rs) calculates the column count from the available width. In an expanded workspace at least 1024 logical pixels wide, `Component::Tabs` appears on the left. Elsewhere the tabs form a row above the content.
 
-Use `Component::Choices` to present up to twelve `ActionChoice` items. Include a localized title, description, click ID and theme icon per choice. The host arranges one to three columns. The [validator](../../crates/openplayer-plugin-sdk/src/view.rs) defines the supported icon names. `Component::Spotlight` presents a featured item. `Component::Shelf` presents up to 24 cards. A card can specify separate `page` and `play` destinations, a short badge and a progress percentage. A single click opens the destination, while a double click or play button requests playback.
+Use `Component::Choices` to present up to twelve `ActionChoice` items. Include a localized title, description, click ID and theme icon per choice. The host arranges one to three columns. The [validator](../../crates/openplayer-plugin-sdk/src/view.rs) defines the supported icon names.
+
+`Component::Spotlight` presents a featured item. `Component::Shelf` presents up to 24 cards. Use a nonblank `PageItem.title`, progress between 0 and 100 and an optional badge of at most 40 UTF-8 bytes. Use an opaque image handle from the host. Omit it for a placeholder with a title initial. With separate `page` and `play` destinations, clicking a cover opens details and double-clicking it or using the play button requests playback.
+
+Vertical scrolling over a shelf moves the containing page. Use horizontal scrolling, Shift with the mouse wheel on Windows, or the row arrows to move one shelf. A nested vertical list passes scrolling back to the page at either end.
+
+Keep `Shelf.id` stable for the same logical row even when rows change order. Keep `FormScope.id` across refreshes and change it on navigation to a different record so the new view starts with fresh scroll and form state. Change `NativePage.page` for a different result set, such as a new search, sort order or season. Keep it for density or layout changes. Use opaque IDs without paths, credentials or raw queries.
 
 For an API 3 catalog use [CatalogRequest](../../crates/openplayer-plugin-sdk/src/catalog.rs) and handle the resulting JSON `CatalogPage` in `ViewEvent::Completed`. Return `Read` on open. The host requires a click or an authorized tool request for mutations. `PlayGroup` plays an indexed series, a season or a collection in order or shuffled. `Inspect` requests technical metadata on demand. Reserve the input ID `catalog-secret` for a masked host credential field. Never place a credential in a regular field, view state or tool input.
 
@@ -97,7 +183,7 @@ let request = CatalogRequest {
 let command = ViewCommand::Catalog { request: Box::new(request) };
 ~~~
 
-An interactive request receives a `CatalogPage` in `ViewEvent::Completed.text`. Read `items`, `total`, `sources`, `feature`, `shelves` and `seasons` as appropriate to the section. Keep `source`, `group` and `item` IDs opaque. Use `Section::Episodes` with the returned group ID and optional season, including zero for specials. A zero limit selects the native default of 36. The SDK accepts limits up to 128, search text up to 512 UTF-8 bytes and a request up to 32 KiB. The official plugin's assistant calls impose smaller limits.
+An interactive request receives a `CatalogPage` in `ViewEvent::Completed.text`. Read `items`, `total`, `sources`, `feature`, `shelves` and `seasons` as appropriate to the section. Each entry in `shelves` pairs a stable `catalog_shelf` identifier with its items. Use the identifier for ordering and control IDs, and localize the heading in the guest. Keep `source`, `group` and `item` IDs opaque. Use `Section::Episodes` with the returned group ID and optional season, including zero for specials. A zero limit selects the native default of 36. The SDK accepts limits up to 128, search text up to 512 UTF-8 bytes and a request up to 32 KiB. The official plugin's assistant calls impose smaller limits.
 
 | Permission | Scope |
 |---|---|
@@ -132,7 +218,7 @@ Since 2.3.0 the desktop ships the SDK host and no plugin packages. Open **Settin
 
 In OpenPlayer 3.1, the player enables new plugins installed from Discover or imported from a local `.opplugin` after user confirmation. Users can disable a plugin in **Settings → Plugins**. Updates, rollbacks and manual folder rescans follow their existing approval rules. AI access is a separate setting and starts off.
 
-Discover requests the latest stable release's `catalog-v3.json`. A missing index or an index without compatible entries permits fallback to `catalog-v2.json`. When both are absent, the player checks individual release manifests. An invalid digest or identity fails validation. Each index schema matches its manifest API. The player checks source, stable tag, manifest hash, unique ID and asset metadata. For AI-enabled packages the entry includes `skill` with `name`, byte `size` and `sha256:`-prefixed `digest`. The release guide asset for `example.opplugin.json` is `example.SKILL.md`. Installation verifies module and guide bytes before writing them. Keep the ZIP's internal guide at the declared relative path. See the [catalog parser](../../crates/openplayer-plugin-runtime/src/updates/catalog/index.rs).
+Discover checks the latest stable release for `catalog-v4.json` first. A missing index or an empty set of compatible packages triggers a check for `catalog-v3.json`, then `catalog-v2.json`. If none supplies a catalog, the player checks individual release manifests. Schemas 4 and 3 carry API 3 manifests. Schema 2 carries API 2 manifests. An invalid digest or identity fails validation. The player checks source, stable tag, manifest hash, unique ID and asset metadata. For AI-enabled packages the entry includes `skill` with `name`, byte `size` and `sha256:`-prefixed `digest`. The release guide asset for `example.opplugin.json` is `example.SKILL.md`. Installation verifies module and guide bytes before writing them. Keep the ZIP's internal guide at the declared relative path. See the [catalog parser](../../crates/openplayer-plugin-runtime/src/updates/catalog/index.rs).
 
 For an update, the plugin ID, owner, repository and manifest filename must match. The plugin version must be newer and match its stable release tag. The installed package is checked again before applying the update. A changed guide, manifest or executable invalidates the prior approval. Rollback restores the previous package and its guide. Search tags never grant permissions.
 
@@ -188,11 +274,11 @@ The native host executes guest code with Wasmi. It limits memory and execution f
 
 ## SDK 2.3
 
-For local distribution, create a ZIP with the `.opplugin` extension. Put `plugin.opplugin.json` and the declared module (`plugin.wasm`, `plugin.dll` or `plugin.exe`) at its root. A manifest-only package needs just the JSON. Drop one archive into the player to review and install. The host reads up to 18 MiB of archive data, applies the existing per-module limits and does not extract arbitrary paths. Upgrades must match the existing repository and have a newer stable version. Check the source before enabling. Local packages do not authenticate the author. Windows native and service modules require Windows x64. Wasm remains portable.
+For local distribution, create a ZIP with the `.opplugin` extension. Put `plugin.opplugin.json` and the declared module (`plugin.wasm`, `plugin.dll` or `plugin.exe`) at its root. A manifest-only package needs just the JSON. Drop one archive into the player to review and install. The host reads up to 18 MiB of archive data, applies the existing per-module limits and does not extract arbitrary paths. Upgrades must match the existing repository and have a newer stable version. Check the source before enabling. Local packages do not authenticate the author. Use the platform-specific filename for a Unix service executable. Wasm remains portable.
 
-[AI Subtitles](services.md) is an optional Windows x64 plugin. The player installer contains no translation worker, speech engine or model.
+[AI Subtitles](services.md) is an optional Windows x64, Linux and macOS plugin. The player installer contains no translation worker, speech engine or model.
 
-The [Service runtime](services.md) adds a Windows x64 process with bounded JSON messages. Use the plugin center for discovery, installation, updates and rollback. API 2 Wasm views and native video providers keep their existing contracts.
+The [Service runtime](services.md) adds a platform-specific process with bounded JSON messages. Use the plugin center for discovery, installation, updates and rollback. API 2 Wasm views and native video providers keep their existing contracts.
 
 ## SDK 2.2
 
@@ -205,7 +291,7 @@ The [Inspector manifest](../../tools/plugin-cli/examples/inspector/manifest.json
 | Slot | Behavior |
 | --- | --- |
 | `titlebar` | A button in windowed mode. The tooltip includes the plugin name and localized action. |
-| `playerMenu` | A player context menu item. A configured shortcut appears at the right. |
+| `playerMenu` | An optional player action. Users enable individual entries in Settings → Context menu. Hiding an entry leaves shortcuts and file browser actions intact. A configured shortcut appears at the right. |
 | `browserMedia`, `browserFolder` | A context menu item for playable files or folders. Requires the `browserSelection` permission and a Wasm view requiring 2.2.0 or later. |
 | `shortcuts` | An unbound row in Settings → Shortcuts. The user picks the chord. Binding IDs use the plugin ID and action ID. Disabling the plugin removes the entry and stops dispatch. |
 | `tracks` | Existing track panel contributions remain supported. |
@@ -312,7 +398,7 @@ sha256sum target/wasm32-unknown-unknown/release/{iptv,segment_export}.wasm
 
 ## Repository metadata and updates
 
-A manifest can declare an `author` string, a bilingual `description` and a public GitHub `repository`. Expand its row in **Settings → Plugins** to see this metadata and check for an update.
+A manifest can declare an `author` string, a localized `description` and a public GitHub `repository`. Expand its row in **Settings → Plugins** to see this metadata and check for an update.
 
 ```json
 {
@@ -445,6 +531,61 @@ This API 2 extension requires a host that understands the optional `settings` ar
 
 Widgets include `toggle`, `decimal`, `font` (searchable native family grid with independent scrolling and typed names), `color` (optional array of up to eight hex `presets`), and `choices` (up to 32 `items` with a string `value` and localized `label`). A decimal step controls the buttons. Manual input accepts values within the declared limits. The host resolves bindings and permissions again when committing a change. Store secrets only through a dedicated credential flow. Preferences are ordinary, unencrypted settings.
 
+### Settings presentation in SDK 3.9
+
+Use [`settingsUi`](../../crates/openplayer-plugin-sdk/src/settings_ui.rs) to group preferences on a player settings page or add hints to declared fields. This optional manifest object requires API 3 and a stable 3.x package minimum of at least `3.9.0`. It grants no permissions. The host still checks the binding, stored value, `when` condition and required permissions. Static themes cannot declare it.
+
+This manifest fragment adds a profile to **Settings → Playback**. Merge it into a service or Wasm view that already declares `storage` and its matching action. After enabling the plugin, choose a profile there and read `settings.profile` from the service options or view fields.
+
+```json
+{
+  "apiVersion": 3,
+  "minimumHostVersion": "3.9.0",
+  "ai": { "supported": false },
+  "settings": [{
+    "id": "profile",
+    "label": { "en": "Profile", "zhCn": "预设" },
+    "default": "film",
+    "widget": {
+      "kind": "choices",
+      "items": [
+        { "value": "film", "label": { "en": "Cinema", "zhCn": "影院" } },
+        { "value": "live", "label": { "en": "Live", "zhCn": "直播" } }
+      ]
+    }
+  }],
+  "settingsUi": {
+    "section": "playback",
+    "fields": [{
+      "id": "profile",
+      "help": { "en": "Choose the default profile.", "zhCn": "选择默认预设。" },
+      "density": "compact",
+      "variant": "accent",
+      "radius": 8,
+      "choices": [{
+        "value": "film",
+        "description": { "en": "For movies and series", "zhCn": "适合电影和剧集" },
+        "icon": "frames"
+      }]
+    }]
+  }
+}
+```
+
+Supply a `section`, a nonempty `fields` list, or both. A section requires at least one `preference` setting. Choose `playback`, `appearance`, `subtitles` or `picture`. Omit the section to retain the existing placement. Subtitle style, caption suggestions and presentation toggles keep their original bindings and controls.
+
+| Field | Accepted values |
+| --- | --- |
+| `id` | An existing `settings` or `videoSettings` ID, at most once. The declaration determines order and value. Dynamic view controls keep the host style. |
+| `help` | [Localized text](#localized-manifest-text) up to 256 UTF-8 bytes per translation. |
+| `density`, `variant` | Density accepts `standard` or `compact`. Variant accepts `standard`, `subtle` or `accent`. Both default to `standard`. The host chooses colors from the active theme. |
+| `radius` | An integer from 0 through 20 logical pixels. Omit to follow the theme. |
+| `choices` | One annotation per declared choice value, up to 32. Include a localized `description` up to 128 UTF-8 bytes per translation, an `icon`, or both. Icon names are `plugin`, `frames`, `sparkles`, `subtitles`, `typography`, `camera` and `stream`. External assets and custom drawing are unsupported. |
+
+Use the exact `items[].value` string as the key for a `choices` widget. For a Windows x64 [video provider](video-providers.md), `select` and `segmentedControl` use the zero-based option index as a decimal string such as `"0"` or `"1"`. Keep these indices stable across languages. Other widget types reject choice annotations.
+
+API 2 and earlier API 3 manifests retain their wire format when this key is omitted. For Rust struct literals, use `settings_ui: None` or `..Default::default()`. Hosts before 3.9 reject the unknown key. Include the correct minimum version in [marketplace submissions](marketplace.md). For legacy GitHub catalogs, publish 3.9-only packages through a separate compatible source. A client reading a shared snapshot parses every manifest before filtering by host version, so one unknown key can invalidate the entire snapshot.
+
 ## Subtitle style commands
 
 All style commands require the `subtitleStyle` permission. Use `setSubtitleStyle` with a typed `setting` containing `property` and `value`, for example `{"type":"setSubtitleStyle","setting":{"property":"fontSize","value":42}}`.
@@ -507,3 +648,36 @@ The official catalog emits `dlssnr.opplugin.json` with package ID `dev.openplaye
 The Windows implementation calls NGX API `0x15`, feature ID `18` from Rust. Rendering and presentation share GPU resources on the playback adapter. A paused RTX 3080 Ti test measured changes in 6,644 of the 20,566 sampled pixels after enabling NR at the same timestamp and output size.
 
 For old packages and their JavaScript API, see the [SDK 1.6 reference](README.md).
+
+## Static themes and icon packs (3.7)
+
+Open **Settings → Appearance** to create a copy of an installed theme or select light and dark themes. Export a copy as an installable ZIP with exactly two root files, `plugin.opplugin.json` and `plugin.optheme`. The first contains the [SDK manifest](../../crates/openplayer-plugin-sdk/src/manifest.rs).
+
+```json
+{
+  "apiVersion": 3, "runtime": "theme", "ai": {"supported": false},
+  "minimumHostVersion": "3.7.0", "version": "1.0.0",
+  "id": "dev.example.slate", "name": {"en": "Slate", "zhCn": "岩灰"},
+  "permissions": [], "actions": []
+}
+```
+
+The second is a ZIP with UTF-8 `theme.json`, referenced artwork directly under `icons/` or `logos/` and optional `LICENSE` and `preview.webp`. No program, Skill, external fonts or network fetches run when applying a theme.
+
+```json
+{
+  "schemaVersion": 1, "kind": "complete", "appearance": "dark",
+  "colors": {"surface": "#151920", "text": "#edf3ff", "accent": "#6cd3e8"},
+  "controls": {"radius": 10, "panelOpacity": 0.88},
+  "icons": {"play": "icons/play.svg", "plugin:dev.example.notes:toolbar": "icons/pen.png"},
+  "multicolor": ["plugin:dev.example.notes:toolbar"], "license": "MIT"
+}
+```
+
+For a source project, place the manifest in `manifest.json` beside `theme.json`, `icons/`, `logos/` and any license notice. Run `cargo run --locked -p openplayer-plugin -- package <project> <output-directory>` from the workspace root. The CLI validates the project and builds the two-file package without a Rust guest or Skill.
+
+Include both named files when using this example. A palette can omit artwork. Use `colors` for a palette only, `icons` for artwork only, `complete` or `mixed` for a combined design. The [theme types](../../crates/openplayer-plugin-sdk/src/theme.rs) define the exact color tokens and metric ranges. Colors accept #RGB, #RRGGBB and #RRGGBBAA. A separate icon pack takes precedence over the same slots in the active theme. For plugin buttons the host looks up `plugin:<id>:toolbar`, then `plugin:<id>:icon`, then the plugin's 24×24 SVG path or built-in fallback. List slots with MCP `theme_list`. The host tints alpha masks except for keys in `multicolor`. Global plugin panel opacity applies unless a plugin declares its own value.
+
+Use SVG, PNG or WebP. Keep ordinary SVG files within 512 KiB and logo SVG files within 2 MiB. Raster assets are limited to 4 MiB each and 32 megapixels combined (32 × 1024² pixels). The host checks file contents, XML structure, local references, cycles and drawing complexity before rendering. Script, external URLs, DTD and nested images are rejected. Keep the theme description within 256 KiB, the payload within 16 MiB compressed, 64 MiB expanded and 512 resource files. See [the validator](../../crates/openplayer-plugin-runtime/src/theme.rs) and [SVG checks](../../crates/openplayer-plugin-runtime/src/theme/vector.rs). Respect the original asset licenses when sharing.
+
+Use the existing `Widget::ColorPicker { rgb }` in a guest form for the native color picker. A completed gesture returns a six-digit hex value with a leading #. No permission is needed for the widget. Publish static themes in catalog v5 with a matching `.optheme` asset and verified digest. Catalog v4 remains available to 3.6 hosts.

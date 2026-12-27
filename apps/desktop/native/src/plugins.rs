@@ -96,13 +96,32 @@ mod tests {
         fn thread_safe<T: Send + Sync>() {}
         thread_safe::<PluginRegistry>();
         let registry = PluginRegistry::load(Path::new(FIXTURES));
+        #[cfg(all(windows, target_arch = "x86_64"))]
         assert!(
             registry.diagnostics().is_empty(),
             "{:?}",
             registry.diagnostics()
         );
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let mut diagnostics = registry.diagnostics().to_vec();
+            diagnostics.sort();
+            assert_eq!(
+                diagnostics,
+                [
+                    "dlssnr.opplugin.json: This runtime requires Windows x64",
+                    "xefg.opplugin.json: This runtime requires Windows x64",
+                ]
+            );
+        }
         assert!(!registry.is_bundled(CAPTURE));
         assert_ne!(registry.approval_key(CAPTURE).unwrap(), CAPTURE);
+        assert_eq!(
+            registry.static_panel(CAPTURE, "open-capture"),
+            Some(NativePanel::Capture)
+        );
+        assert_eq!(registry.static_panel(CAPTURE, "save-screenshot"), None);
+        assert_eq!(registry.static_panel(CAPTURE, "undeclared"), None);
         let context = PlaybackContext::default();
         assert_eq!(
             registry.invoke(CAPTURE, "save-screenshot", context),
@@ -145,6 +164,11 @@ mod tests {
         let contribution = &typography.panel_contributions[0];
         assert_eq!(contribution.slot, PanelSlot::Tracks);
         assert_eq!(contribution.icon, PlaybackControlIcon::Typography);
+        // This action looks like a panel, but a guest has to resolve it first.
+        assert_eq!(
+            registry.static_panel(SUBTITLES, &contribution.actions[0]),
+            None
+        );
         assert_eq!(
             registry.invoke(SUBTITLES, &contribution.actions[0], context),
             Ok(HostAction::OpenPanel {

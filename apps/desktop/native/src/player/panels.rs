@@ -1,4 +1,4 @@
-use gpui::{Context, Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px, rgba};
+use gpui::{Context, Div, Pixels, Window, div, prelude::*, px, rgba};
 use gpui_ce_motion::Frame;
 use serde_json::{Value, json};
 
@@ -12,6 +12,16 @@ use super::{
 
 pub(super) fn panel_bottom(width: Pixels, regular: f32) -> Pixels {
     px(if width < COMPACT_WIDTH { 98. } else { regular })
+}
+
+fn menu_divider(p: super::theme::Palette) -> gpui::AnyElement {
+    div()
+        .h(px(1.))
+        .my_1()
+        .mx_2()
+        .flex_none()
+        .bg(p.line)
+        .into_any_element()
 }
 
 impl PlayerView {
@@ -31,7 +41,9 @@ impl PlayerView {
         if let Some(panel) = self.ui.panel {
             surface = surface.child(self.media_panel(panel, window, media_motion, cx));
         }
-        if let Some(section) = self.ui.settings.as_deref() {
+        if self.inline_settings()
+            && let Some(section) = self.ui.settings.as_deref()
+        {
             surface = surface.child(self.settings_dialog(section, section_motion, window, cx));
         }
         if let Some(stream) = self.ui.stream.as_ref() {
@@ -50,14 +62,18 @@ impl PlayerView {
         let palette = self.palette;
         let viewport = window.viewport_size();
         let extra = self.plugin_menu_rows(None, cx);
-        let height = px((((menu.items.len() + extra.len()) as f32) * 32. + 18.).min(520.))
+        let height = px((((menu.items.len() + extra.len()) as f32) * 32. + 30.).min(520.))
             .min((viewport.height - px(16.)).max(px(20.)));
         // Keep extension actions near the top, between the open and playback groups.
         let split = menu
             .items
             .iter()
-            .position(|item| item.divider)
-            .unwrap_or(menu.items.len());
+            .take_while(|item| {
+                super::menu::ITEMS
+                    .iter()
+                    .any(|def| def.group == 0 && def.action == item.id)
+            })
+            .count();
         let MenuPosition::Pointer { x, y } = menu.position;
         let x = px(x).max(px(8.)).min(viewport.width - px(258.));
         let y = px(y).max(px(8.)).min(viewport.height - height - px(8.));
@@ -71,7 +87,7 @@ impl PlayerView {
             .rounded(px(12.))
             .border_1()
             .border_color(palette.line)
-            .bg(palette.strong)
+            .bg(palette.menu)
             .p_1()
             .occlude()
             .child(
@@ -82,12 +98,7 @@ impl PlayerView {
                     .children({
                         let mut rows = menu.items.iter().map(|item| {
                             if item.divider {
-                                return div()
-                                    .h(px(1.))
-                                    .my_1()
-                                    .mx_2()
-                                    .bg(palette.line)
-                                    .into_any_element();
+                                return menu_divider(palette);
                             }
                             let mut entry = row(item_id("context-item", &item.id), palette, false)
                                 .gap_2()
@@ -117,7 +128,15 @@ impl PlayerView {
                                 .into_any_element()
                         });
                         let mut entries = rows.by_ref().take(split).collect::<Vec<_>>();
-                        entries.extend(extra);
+                        if !extra.is_empty() {
+                            if split > 0 {
+                                entries.push(menu_divider(palette));
+                            }
+                            entries.extend(extra);
+                            if split == 0 {
+                                entries.push(menu_divider(palette));
+                            }
+                        }
                         entries.extend(rows);
                         entries
                     }),
@@ -175,67 +194,94 @@ impl PlayerView {
                 true,
                 cx,
             ));
-        let list = div()
-            .id("native-playlist-items")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll();
-        let list =
-            if self.show_history {
-                list.children(ui.history.iter().enumerate().map(|(index, entry)| {
-                    command(
-                        row(("history", index), palette, false)
-                            .child(div().flex_1().truncate().child(entry.name.clone()))
-                            .child(div().text_size(px(11.)).text_color(palette.faint).child(
-                                format!("{} / {}", time(entry.position), time(entry.duration)),
-                            )),
-                        "historyItem",
-                        json!(index),
-                        true,
-                        cx,
-                    )
-                }))
-                .when(ui.history.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .p_3()
-                            .text_color(palette.muted)
-                            .child(ui.label("media.emptyPlaylist")),
-                    )
-                })
-            } else {
-                list.children(ui.queue.iter().enumerate().map(|(index, entry)| {
-                    command(
-                        row(
-                            ("playlist-item", index),
-                            palette,
-                            ui.queue_index == Some(index),
-                        )
-                        .child(
-                            div()
-                                .text_color(palette.faint)
-                                .min_w(px(20.))
-                                .child(format!("{}", index + 1)),
-                        )
-                        .child(div().flex_1().truncate().child(entry.name.clone())),
-                        "queueItem",
-                        json!(index),
-                        true,
-                        cx,
-                    )
-                }))
-                .when(ui.queue.is_empty(), |el| {
-                    el.child(command(
-                        row("add-to-empty-playlist", palette, false)
-                            .child(ui.label("media.addFiles")),
-                        "appendFiles",
-                        Value::Null,
-                        !self.picker_open,
-                        cx,
-                    ))
-                })
-            };
+        let history = self.show_history;
+        let count = if history {
+            ui.history.len()
+        } else {
+            ui.queue.len()
+        };
+        let list = div().flex_1().min_h_0().w_full();
+        let list = if count > 0 {
+            list.child(
+                gpui::uniform_list(
+                    if history {
+                        "native-history-items"
+                    } else {
+                        "native-playlist-items"
+                    },
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let ui = &this.ui;
+                        range
+                            .filter_map(|index| {
+                                if history {
+                                    let entry = ui.history.get(index)?;
+                                    Some(command(
+                                        row(("history", index), palette, false)
+                                            .h(px(34.))
+                                            .child(
+                                                div().flex_1().truncate().child(entry.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.muted)
+                                                    .child(format!(
+                                                        "{} / {}",
+                                                        time(entry.position),
+                                                        time(entry.duration)
+                                                    )),
+                                            ),
+                                        "historyItem",
+                                        json!(index),
+                                        true,
+                                        cx,
+                                    ))
+                                } else {
+                                    let entry = ui.queue.get(index)?;
+                                    Some(command(
+                                        row(
+                                            ("playlist-item", index),
+                                            palette,
+                                            ui.queue_index == Some(index),
+                                        )
+                                        .h(px(34.))
+                                        .child(
+                                            div()
+                                                .text_color(palette.muted)
+                                                .min_w(px(20.))
+                                                .child((index + 1).to_string()),
+                                        )
+                                        .child(div().flex_1().truncate().child(entry.name.clone())),
+                                        "queueItem",
+                                        json!(index),
+                                        true,
+                                        cx,
+                                    ))
+                                }
+                            })
+                            .collect()
+                    }),
+                )
+                .size_full(),
+            )
+        } else if history {
+            list.child(
+                div()
+                    .p_3()
+                    .text_color(palette.muted)
+                    .child(ui.label("media.emptyPlaylist")),
+            )
+        } else {
+            list.child(command(
+                row("add-to-empty-playlist", palette, false).child(ui.label("media.addFiles")),
+                "appendFiles",
+                Value::Null,
+                !self.picker_open,
+                cx,
+            ))
+        };
         div()
             .absolute()
             .right(if width < COMPACT_WIDTH {
@@ -578,14 +624,13 @@ impl PlayerView {
                             .text_color(palette.muted)
                             .child(ui.label("streamDialog.subtitle")),
                     )
-                    .child(self.draft_field(
-                        EditTarget::Stream,
-                        ui.label("streamDialog.urlLabel"),
-                        "",
-                        cx,
-                    ))
-                    .when_some(stream.error.as_ref(), |el, error| {
-                        el.child(div().text_color(palette.danger).child(error.clone()))
+                    .child(self.player_field(EditTarget::Stream, window, cx))
+                    .when(stream.error.is_some(), |el| {
+                        el.child(
+                            div()
+                                .text_color(palette.danger)
+                                .child(ui.label("streamDialog.invalid")),
+                        )
                     })
                     .child(
                         div()
@@ -613,8 +658,8 @@ impl PlayerView {
                                 )
                                 .cursor_pointer()
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.commit_edit(cx);
+                                    |this, _, window, cx| {
+                                        this.commit_field(EditTarget::Stream, window, cx);
                                     },
                                 )),
                             ),
@@ -662,55 +707,6 @@ impl PlayerView {
                             }),
                     ),
             )
-    }
-
-    pub(super) fn draft_field(
-        &self,
-        target: EditTarget,
-        placeholder: SharedString,
-        initial: &str,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        let active = self.edit.as_ref().filter(|(edit, _)| *edit == target);
-        let shown = active.map_or(initial, |(_, value)| value.as_str());
-        let label = if shown.is_empty() {
-            placeholder
-        } else {
-            shown.to_owned().into()
-        };
-        let active = active.is_some();
-        let text = initial.to_owned();
-        let id = match &target {
-            EditTarget::Stream => "stream-url".to_owned(),
-            EditTarget::Accent => "accent-text".to_owned(),
-        };
-        div()
-            .id(SharedString::from(id))
-            .min_w(px(120.))
-            .flex_1()
-            .min_h(px(30.))
-            .px_3()
-            .py_1()
-            .bg(palette.control)
-            .border_1()
-            .border_color(if active { palette.accent } else { palette.line })
-            .rounded_md()
-            .hover(move |style| style.border_color(palette.accent))
-            .cursor_text()
-            .font_weight(FontWeight::NORMAL)
-            .text_color(if shown.is_empty() {
-                palette.faint
-            } else {
-                palette.text
-            })
-            .child(div().truncate().child(label))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.edit.as_ref().is_none_or(|(edit, _)| *edit != target) {
-                    this.edit = Some((target.clone(), text.clone()));
-                    cx.notify();
-                }
-            }))
     }
 }
 

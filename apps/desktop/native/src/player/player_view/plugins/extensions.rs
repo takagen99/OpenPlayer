@@ -30,7 +30,7 @@ impl PlayerView {
         let Some(registry) = &self.plugins.registry else {
             return vec![];
         };
-        let zh = locale::resolve_language(&self.ui.language) == "zh-CN";
+        let language = locale::resolve_language(&self.ui.language);
         let mut result = Vec::new();
         for plugin in registry
             .plugins()
@@ -46,8 +46,8 @@ impl PlayerView {
                 result.push(Entry {
                     plugin: plugin.id.clone(),
                     action: action.id.clone(),
-                    name: plugin.name.get(zh).to_owned(),
-                    label: action.label.get(zh).to_owned(),
+                    name: plugin.name.for_locale(language).to_owned(),
+                    label: action.label.for_locale(language).to_owned(),
                     glyph: plugin_icon(plugin, panel.icon),
                 });
             }
@@ -112,6 +112,13 @@ impl PlayerView {
             .collect()
     }
 
+    pub(in crate::player) fn menu_choices(&self) -> Vec<(String, String, SharedString)> {
+        self.extra_actions(PanelSlot::PlayerMenu)
+            .into_iter()
+            .map(|e| (e.key(), format!("{} · {}", e.name, e.label), e.glyph))
+            .collect()
+    }
+
     pub(in crate::player) fn plugin_menu_rows(
         &self,
         selection: Option<(&Path, bool)>,
@@ -138,8 +145,15 @@ impl PlayerView {
         };
         let p = self.palette;
         let mut result = Vec::new();
-        for e in self.extra_actions(slot) {
-            if result.is_empty() {
+        let mut entries = self.extra_actions(slot);
+        if selection.is_none() && !self.ui.menu_order.is_empty() {
+            entries.sort_by_cached_key(|e| self.ui.menu_order.rank(&e.key()));
+        }
+        for e in entries {
+            if selection.is_none() && !self.ui.menu.visible(&e.key()) {
+                continue;
+            }
+            if selection.is_some() && result.is_empty() {
                 result.push(
                     div()
                         .h(px(1.))

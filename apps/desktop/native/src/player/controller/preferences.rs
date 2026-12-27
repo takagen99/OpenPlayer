@@ -3,6 +3,8 @@ mod legacy_shortcuts;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub(super) const LAYOUT: &str = "emptyWindowLayout";
+pub(super) const APPEARANCE: &str = "nativeThemeChoice";
 pub(super) const ACCENT: &str = "accentOverride";
 pub(super) const LANGUAGE: &str = "languageMode";
 pub(super) const INCOGNITO: &str = "incognitoMode";
@@ -20,6 +22,10 @@ pub(super) const MEDIA_BROWSER_OPTIONS: &str = "mediaBrowserOptions";
 pub(super) const PLUGIN_DATA: &str = "nativePluginPreferences";
 pub(super) const PLUGIN_ENABLEMENT: &str = "nativePluginEnablement";
 pub(super) const PLUGIN_PLAYBACK_CONTROLS: &str = "nativePluginPlaybackControls";
+pub(super) const TOOLBAR_ORDER: &str = "playbackToolbarOrder";
+pub(super) const MENU_ORDER: &str = "playerMenuOrder";
+pub(super) const SETTINGS_WINDOW: &str = "settingsWindow";
+pub(super) const MENU: &str = "playerMenuOverrides";
 pub(super) const NATIVE_PLAYBACK_CONTROLS: &str = "hiddenNativePlaybackControls";
 pub(super) const EXPORT_QUEUE: &str = "nativeVideoExportQueue";
 pub(super) const CAPTURE_OPTIONS: &str = "nativeCaptureOptions";
@@ -29,14 +35,13 @@ pub(super) const FRAME_GENERATION_RESOLUTION: &str = "nativeFrameGenerationResol
 pub(super) const NEURAL_RENDERING: &str = "nativeNeuralRendering";
 pub(super) const COMPUTE_GPUS: &str = "nativeComputeGpus";
 pub(super) const DEFAULT_TITLEBAR_OPACITY: f64 = 0.42;
-pub(super) const DEFAULT_TRANSPORT_OPACITY: f64 = 0.54;
+pub(super) const DEFAULT_TRANSPORT_OPACITY: f64 = 0.70;
 
 const FIT_WINDOW: (&str, &str) = ("fitWindowToVideo", "Ctrl+H");
 
 const MONITOR: (&str, &str) = ("performanceMonitor", "Ctrl+Shift+P");
 pub(super) const DEFAULT_CHORDS: [(&str, &str);
-    14 + cfg!(windows) as usize + 2 * cfg!(all(windows, target_arch = "x86_64")) as usize] = [
-    #[cfg(windows)]
+    15 + 2 * cfg!(all(windows, target_arch = "x86_64")) as usize] = [
     MONITOR,
     #[cfg(all(windows, target_arch = "x86_64"))]
     ("toggleFrameGeneration", ""),
@@ -71,9 +76,6 @@ fn decode_chords(value: &str) -> BTreeMap<String, String> {
         return default_chords();
     };
     for (action, chord) in [FIT_WINDOW, MONITOR] {
-        if !cfg!(windows) && action == MONITOR.0 {
-            continue;
-        }
         // Older native profiles have no entry for the new action. A saved null is an explicit unbind.
         if !stored.contains_key(action)
             && !stored.values().any(|value| value.as_deref() == Some(chord))
@@ -93,7 +95,6 @@ fn encode_chords(bindings: &BTreeMap<String, String>) -> serde_json::Result<Stri
         .map(|(action, chord)| (action.as_str(), Some(chord.as_str())))
         .collect();
     stored.entry(FIT_WINDOW.0).or_insert(None);
-    #[cfg(windows)]
     stored.entry(MONITOR.0).or_insert(None);
     serde_json::to_string(&stored)
 }
@@ -144,6 +145,8 @@ pub(super) fn storage_directory() -> PathBuf {
 
 pub(super) struct Preferences {
     path: PathBuf,
+    // Refresh the settings index only on configuration edits, never on playback ticks.
+    revision: u64,
     pub(super) pending: BTreeMap<&'static str, Option<String>>,
 }
 
@@ -151,6 +154,7 @@ impl Preferences {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
+            revision: 0,
             pending: BTreeMap::new(),
         }
     }
@@ -160,6 +164,8 @@ impl Preferences {
             &self.path,
             [
                 ACCENT,
+                APPEARANCE,
+                LAYOUT,
                 LANGUAGE,
                 INCOGNITO,
                 QUIET_KEYBOARD,
@@ -176,6 +182,10 @@ impl Preferences {
                 PLUGIN_ENABLEMENT,
                 PLUGIN_DATA,
                 PLUGIN_PLAYBACK_CONTROLS,
+                MENU,
+                TOOLBAR_ORDER,
+                MENU_ORDER,
+                SETTINGS_WINDOW,
                 NATIVE_PLAYBACK_CONTROLS,
                 EXPORT_QUEUE,
                 CAPTURE_OPTIONS,
@@ -189,7 +199,22 @@ impl Preferences {
     }
 
     pub(super) fn set(&mut self, key: &'static str, value: Option<String>) {
+        if !matches!(
+            key,
+            SETTINGS_WINDOW
+                | EXPORT_QUEUE
+                | LAST_MEDIA_DIRECTORY
+                | MEDIA_BROWSER_OPTIONS
+                | FAVORITE_DIRECTORIES
+                | FAVORITE_MEDIA
+        ) {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.pending.insert(key, value);
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(super) fn load_shortcuts(&self, stored: Option<&str>) -> BTreeMap<String, String> {
@@ -256,6 +281,17 @@ mod tests {
         bindings.insert(id.into(), "Ctrl+Shift+I".into());
         assert_eq!(decode_chords(&encode_chords(&bindings).unwrap()), bindings);
         assert!(!default_chords().contains_key(id));
+    }
+
+    #[test]
+    fn performance_monitor_preserves_shortcut_conflicts_and_explicit_unbinds() {
+        assert_eq!(default_chords()[MONITOR.0], MONITOR.1);
+        assert_eq!(decode_chords("{}")[MONITOR.0], MONITOR.1);
+        let conflict = decode_chords(r#"{"openMedia":"Ctrl+Shift+P"}"#);
+        assert!(!conflict.contains_key(MONITOR.0));
+        let mut reset = default_chords();
+        reset.remove(MONITOR.0);
+        assert_eq!(decode_chords(&encode_chords(&reset).unwrap()), reset);
     }
 
     #[test]

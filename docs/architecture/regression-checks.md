@@ -2,12 +2,56 @@
 
 Run the Rust tests and Clippy on each target. Use a disposable OS account or profile when validating installation and file associations. The [package workflow](../../.github/workflows/package-validation.yml) exercises installed copies and records evidence for the candidate binaries.
 
+- **Settings.** Open Settings twice while a video plays. Expect one resizable preferences window. Try keyboard navigation, a long-language dropdown and search in a narrow window. Confirm that keys typed in search do not control playback. Switch to the player and verify its shortcuts. Close the player with Settings open and verify both windows close. Reopen and verify the last normal size and page, with no search or undo state restored.
+- **Settings and Marketplace.** With both open, search in the marketplace, drag Settings by its title, minimize and restore it, then close it with the caption button. The marketplace should keep its search and the player should keep playing.
+- **Picture adjustment on Windows.** Minimize the playing video with Settings open. Choose **Picture → Adjust over video**. The player should return to the foreground with the playback bar hidden. Compare the panel with the configured playback bar opacity. Resize to a narrow window, scroll to the last option and verify that the header stays accessible. Return to Settings, then try **Done** and Escape in separate visits.
+- **Video with Settings open.** Use two different window sizes. Switch pages, resize Settings and move the pointer across the playing video. The image must keep its size and continue playing after Settings closes. Reopen Settings, resize the player and verify the video follows the player. On Windows the `settings-video` cadence probe checks callback routing and D3D11 buffer resizes during these transitions. Use a local video longer than 10 seconds.
+- **Time buttons.** Hover the elapsed and total labels in clock and frame modes. Check the text is centered inside each highlight and the seek bar remains steady across digit changes. Repeat at compact width.
+- **Preferences and plugins.** Check that a fresh profile has no modified items. Change a native switch and an enabled plugin option. Find both in Modified, restore one and undo. Edit it again before undo and verify the newer change is kept. Check an older package and one with `settingsUi`. Move and hide a toolbar action, preview the narrow bar, and verify the persisted order and individual reset. Confirm that clearing the media browser cache leaves media, favorites and history intact.
 - **Open and browse.** Double-click the empty window. Navigate using the editable address, play from a thumbnail, save a folder and a media favorite, then relaunch. Check the last folder, sort, category, media filter and favorites. Open several media files together and check the playlist.
+- **Windows playback edges.** On a Windows 11 desktop, play a solid clip with black letterboxing. Inspect the desktop at native resolution, since a video capture omits the system frame. Check for a one-pixel outline on all four edges with the player focused and unfocused. Toggle fullscreen twice, maximize, snap and restore. Fullscreen must reach all four screen corners. Only the restored window should have rounded corners, and its edges must still resize. Repeat over Remote Desktop to exercise the fallback mask.
+- **Open File Location on Windows.** Open several File Explorer windows. Leave the video folder in a background tab with a different file selected. Keep the windows open through installation. From the player's built-in browser, double-click the video and choose Open File Location during playback. Verify the video is the only selection in the displayed folder and the unrelated tab still shows its original directory. Repeat with the folder absent, active and minimized. The Windows `browser-reveal` cadence probe opens `OPENPLAYER_BENCH_MEDIA` through the browser, runs the menu action and reads the Explorer selection back. Use an absolute local path and select a different file before each run.
 - **Search and keyboard focus.** Type with the keyboard during playback. Try `arial` and `wryh` (微软雅黑, when installed) in a font picker, `whms` in Settings, and a plugin name in the marketplace. In the media browser use Ctrl+F to search English names and Chinese initials, then Ctrl+L to type a path. Check IME composition, key repeat, editing keys, Enter and Escape. Playback shortcuts must resume after leaving the field. On Windows the studio probe sends keydown and keyup messages through the normal event loop so a swallowed keystroke fails the test even when pasting works.
 - **Play.** Try video, pure audio, subtitles and a stream. Verify moving frames, audio, seek, pause, frame stepping, track selection, volume and media properties. Check that narrow controls fit and the pointer and controls hide after inactivity.
 - **Timeline previews.** Sweep across the seek bar of a local video, stop, then move up onto the single preview. Confirm that four neighbors appear. Pause playback, move from the first tile to the second and hold still. The second tile should grow and show its own time. Repeat during playback, moving onto the last tile before it has loaded. Check the same behavior with a rotated clip, then disable timeline previews and verify that seeking still works. On Windows the `timeline-hover` cadence probe logs frame availability separately from tile widths. Compare the delay from the last rail movement as well as the wait after entering the preview.
 - **Window.** Play portrait and landscape footage, drag-resize, then press Ctrl+H to resume fitting. Check dragging from the stage, fullscreen, titlebar actions, focus and keyboard input. On Linux verify both X11 and Wayland. On macOS also open a file from Finder with the application already running.
 - **Update.** Exercise the installed package on an isolated release feed. Verify the original package survives a failed download, bad checksum or cancellation. Install the next fixture and confirm playback, favorites and history after relaunch. Windows uses NSIS, macOS opens the downloaded DMG, and Linux tests both apt and AppImage replacement. [Harness](../../apps/desktop/scripts/run-upgrade-smoke.mjs)
+
+## 3.5 local plugin packages
+
+Use a clean test profile and leave AI access off. Prepare trusted `.opplugin` builds of IPTV, Multi-stream Wall, Media Library and Segment Export in one folder. The [Windows drop probe](../../apps/desktop/scripts/test-package-drop.py) needs a visible desktop, pinned libmpv and FFmpeg on PATH. Set `OPENPLAYER_TEST_PACKAGES` to the folder containing `iptv.opplugin`, `multi-stream-wall.opplugin`, `media-library.opplugin` and `segment-export.opplugin`. Run from the repository root.
+
+~~~powershell
+cargo test --locked -p openplayer-desktop --lib player::plugin_open::
+python apps/desktop/scripts/test-package-drop.py --packages "$env:OPENPLAYER_TEST_PACKAGES"
+cargo test --locked --release --manifest-path tools/windows-plugin-preview/Cargo.toml --target-dir target/windows-plugin-preview
+./apps/desktop/scripts/test-windows-plugin-shell.ps1
+~~~
+
+- **Drag and review.** The probe exercises both the playing video and Settings → Shortcuts. Hover with two packages, leave, drop, cancel and drop again. Check the registry stays unchanged until confirmation. After approval, verify both new plugins are enabled, the clip advances, and the queue, media generation and settings page stay unchanged.
+- **Review decisions.** Check names, versions, permissions and AI tools against the manifests. Mix valid, duplicate and malformed packages. Replace a valid file with another build after review. Confirm only eligible, unchanged packages install and inspect each result. Cancel another batch and restart to check that nothing from it was installed.
+- **File associations.** On Windows test double-click and **Preview and install with OpenPlayer**, including when a different app owns the default. In Finder and a Linux file manager use **Open With** on one package and then several. Verify the installed Linux desktop entry advertises `application/x-openplayer-plugin`. For AppImage, check desktop integration separately. Include a filename with spaces, Unicode and uppercase `.OPPLUGIN`.
+- **Window reuse.** Start with one local package and open another from the same profile. Check the original window shows both entries and no plugin was installed. Repeat with a playing window and verify that playback continues. Launch the desktop executable with a clip between two packages as positional arguments. Only the clip should enter the queue. Check that a different profile never receives the preview and that closing a window removes its preview registration.
+- **Explorer preview.** The [handler and NSIS checks](../../tools/windows-plugin-preview/README.md) use an isolated COM test and a temporary registry namespace. Also install in a test account, close OpenPlayer, press **Alt+P** and select a locally built package. Compare metadata and permissions with the manifest. Check that no player starts or plugin files appear. Select a damaged package and verify the previous details disappear. Test a lightweight update with the pane open, then uninstall and verify unrelated defaults remain intact.
+
+## 3.5 native plugin cards on Windows
+
+On a visible desktop, restore the pinned libmpv runtime, put ffmpeg on PATH and supply trusted development packages. Each probe uses a separate temporary profile and a generated silent clip. Omit an option to skip that package. Pass `--binary` with the path to a desktop library test executable to reuse a build.
+
+~~~powershell
+python apps/desktop/scripts/test-plugin-cards.py --library ./media-library.opplugin --gallery ./example.ui.gallery.opplugin --wall ./multi-stream-wall.opplugin
+~~~
+
+Over a shelf, verify that wheel and pixel input on the vertical axis move only the page. Horizontal input and Shift with the wheel should move only the hovered row. Check both ends, the player's volume and playback, and the handoff from nested vertical lists. Open details after scrolling a row, verify the new row starts at the left edge, then check that a refresh within a page preserves position. In the gallery, compare single and double clicks, resize the window and try all four layouts. The wall exercises `SessionRow` with real video sessions.
+
+## 3.5 Jellyfin library scans
+
+Run `cargo test --locked -p openplayer-sources --test protocols jellyfin` and `cargo test --locked -p openplayer-desktop --lib library::remote::tests`. For the interactive pass, use a test server with two libraries, nested series and enough episodes for multiple pages.
+
+- Import only one library recursively. Check that item requests stay scoped to its parent ID and advance through pages. Compare movie and episode counts, series posters, watched state and resume positions with the server. The other library should remain absent.
+- Import the account root with overlapping collections. Check that the recursive query has no parent filter and does not walk each collection. Verify that Jellyfin virtual episodes do not appear as playable titles. An episode backed by a file must remain available even when its duration is unknown.
+- Observe progress while the scan runs during playback. Check it never moves backward and reaches 100% only after the catalog is committed. Refresh without changes and check for duplicate episodes.
+- Compare gzip and uncompressed item responses. Test a server that rejects the initial recursive query and verify directory traversal still finds the videos. Test a truncated gzip response and an incomplete later page. A failed refresh must preserve the previous catalog and must not mark unseen videos as missing. Retry with a valid response.
 
 ## 3.4 playback interaction
 
@@ -25,6 +69,25 @@ Run the Windows probe in an elevated terminal with other OpenPlayer instances cl
 - On macOS use `pmset -g assertions`. On Linux check the desktop portal on X11 and Wayland. Test pause before the portal responds. A late response must release its request.
 
 The Windows probe dispatches GPUI events in a real player window. It cannot validate the physical touchpad driver or display firmware. The power policy belongs to the host window. [mpv's screensaver option](https://mpv.io/manual/stable/#options-stop-screensaver) depends on the video output and the pinned 0.42.0 and development [libmpv output](https://github.com/mpv-player/mpv/blob/master/video/out/vo_libmpv.c) do not own this window. GPUI Fast 0.1.23, 0.1.24, [main](https://github.com/longbridge/gpui-fast/blob/79323c89a286662a7a94d0bcc32aaa58308cf35d/crates/gpui_platform_windows/src/platform.rs) and [direct upstream](https://github.com/zed-industries/gpui/blob/main/crates/gpui_platform_windows/src/platform.rs) request system idle protection on Windows. Video also needs the [display request](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest). For input, use the existing GPUI Fast single-axis setting. The separate [momentum transfer report](https://github.com/zed-industries/zed/issues/66013) covers moving between panes.
+
+## Text fields on Windows
+
+~~~powershell
+./tools/benchmarks/windows-effects.ps1 -Cases text-fields -Media C:/Media/sample.mp4 -DebugBuild
+~~~
+
+Use a local clip at least ten seconds long. In an isolated player profile the probe types into the stream and accent fields through the Windows event loop. It checks Ctrl+A, editing in the middle, preservation after a rejected paste or invalid URL, UTF-16 password masking, paragraph breaks, and submitting a short hex color. Composition uses the GPUI input handler directly. Also try choosing a Chinese candidate with the installed IME, changing focus with Tab and Shift+Tab, then using Escape to return to playback. On macOS, check Command+A/C/X/V.
+
+## Playback plugin panels on Windows
+
+Supply a local clip at least ten seconds long. The idle case leaves the queue empty. Point `-Example` at a directory with trusted Windows packages named `lsfg4.opplugin`, `xefg.opplugin`, `dlssnr.opplugin` and `ai-subtitles.opplugin`.
+
+~~~powershell
+./tools/benchmarks/windows-effects.ps1 -Cases panel-idle -Example C:\plugins -Media C:\media\sample.mp4 -DebugBuild
+./tools/benchmarks/windows-effects.ps1 -Cases panel-open -Example C:\plugins -Media C:\media\sample.mp4 -DebugBuild
+~~~
+
+Both probes click the actual toolbar buttons for frame generation, neural rendering and AI subtitles. The video case pauses after the first round. Leave the pointer still after each click. Check that the right popup opens without starting a plugin job, reaches full opacity and keeps its content through fade-out. After dismissal, the popup must unmount without another mouse event. An idle or paused window must also stop the animation timer. With reduced motion, dismissal should be immediate. Compare input and paint times on the same machine. These checks leave effects and speech recognition off.
 
 ## 3.1 workspace on Windows
 

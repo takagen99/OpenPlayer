@@ -1,7 +1,9 @@
 use super::*;
+use crate::player::player_view::controls::{Choice, ChoiceMenu, Skin, Toggle};
 use crate::player::{
+    player_view::quick_open::address::input_field,
     theme::Palette,
-    widgets::{item_id, text_button, tooltip},
+    widgets::{disabled, item_id, text_button, tooltip},
 };
 use gpui::{Bounds, Div, MouseButton, Pixels, canvas, div, px, relative};
 use gpui_base::Progress;
@@ -12,21 +14,20 @@ use std::{cell::Cell, rc::Rc};
 pub(in crate::player::player_view::plugins) struct Form {
     pub(in crate::player::player_view::plugins) values: BTreeMap<String, String>,
     sections: BTreeMap<String, bool>,
-    menu: Option<String>,
+    edit: Option<(String, Entity<AddressInput>)>,
     // Preview locally. Commit one event on release, including outside the track.
     drag: Option<(String, u32, String)>,
 }
 
 impl Form {
-    #[cfg(windows)]
     pub(in crate::player::player_view::plugins) fn close_menu(&mut self) {
-        self.menu = None;
+        self.edit = None;
     }
     pub(in crate::player::player_view::plugins) fn refresh(&mut self, components: &[Component]) {
         let mut sections = BTreeMap::new();
         self.values.clear();
         self.drag = None;
-        self.menu = None;
+        self.close_menu();
         for component in components {
             if let Component::Control(c) = component {
                 if let Some(value) = c.value() {
@@ -96,7 +97,7 @@ impl PlayerView {
             && *old != value
         {
             *old = value;
-            view.controls.menu = None;
+            view.controls.close_menu();
             self.guest_event(ViewEvent::Click { id }, cx);
         }
     }
@@ -150,10 +151,29 @@ impl Range {
         self,
         target: Target,
         id: String,
+        busy: bool,
         p: Palette,
         cx: &Context<PlayerView>,
     ) -> impl IntoElement {
         let ratio = self.value.abs_diff(self.min) as f32 / self.max.abs_diff(self.min) as f32;
+        if busy {
+            return div()
+                .flex_1()
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .opacity(0.58)
+                .child(
+                    div().w_full().h(px(4.)).rounded_full().bg(p.line).child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(p.accent)
+                            .w(relative(ratio)),
+                    ),
+                )
+                .into_any_element();
+        }
         let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let measured = bounds.clone();
         let shift = self.channel.map(|(_, s)| s).unwrap_or(0);
@@ -244,11 +264,14 @@ impl Range {
             )
             .on_mouse_up(MouseButton::Left, cx.listener(commit.clone()))
             .on_mouse_up_out(MouseButton::Left, cx.listener(commit))
+            .into_any_element()
     }
 }
 
 pub(in crate::player::player_view::plugins) struct Controls<'a> {
     pub target: Target,
+    pub style: Option<&'a openplayer_plugin_sdk::SettingsUi>,
+    pub ui: &'a crate::player::ui_state::UiState,
     pub form: &'a Form,
     pub devices: &'a [String],
     pub palette: Palette,
@@ -256,11 +279,112 @@ pub(in crate::player::player_view::plugins) struct Controls<'a> {
     pub cx: &'a Context<'a, PlayerView>,
 }
 
+fn validated_value(control: &Control, raw: &str) -> Option<String> {
+    let mut next = control.clone();
+    let raw = raw.trim();
+    if matches!(next.widget, Widget::ColorPicker { .. }) && raw.len() != 7 {
+        return None;
+    }
+    next.set_value(raw)?;
+    next.value()
+}
+
 impl Controls<'_> {
+    fn editable_value(&self, c: &Control, display: String) -> gpui::AnyElement {
+        let Self {
+            target,
+            form,
+            palette: p,
+            busy,
+            cx,
+            ..
+        } = *self;
+        let key = c.id.clone();
+        if let Some((_, field)) = form.edit.as_ref().filter(|(id, _)| id == &key && !busy) {
+            let field = field.clone();
+            let valid = validated_value(c, field.read(cx).text()).is_some();
+            let control = c.clone();
+            let apply = {
+                let field = field.clone();
+                move |view: &mut PlayerView,
+                      window: &mut gpui::Window,
+                      cx: &mut Context<PlayerView>| {
+                    let Some(value) = field
+                        .read(cx)
+                        .unmarked_text()
+                        .and_then(|s| validated_value(&control, s))
+                    else {
+                        return;
+                    };
+                    if let Some(form) = view.form_mut(target) {
+                        form.close_menu();
+                    }
+                    view.focus.focus(window, cx);
+                    view.change_control(target, key.clone(), value, cx);
+                    cx.notify();
+                }
+            };
+            let click = apply.clone();
+            return div()
+                .flex()
+                .items_center()
+                .h(px(31.))
+                .w(px(114.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if valid { p.accent } else { p.danger })
+                .bg(p.control)
+                .on_key_down(
+                    cx.listener(move |view, e: &gpui::KeyDownEvent, window, cx| {
+                        match e.keystroke.key.as_str() {
+                            "enter" => apply(view, window, cx),
+                            "escape" => {
+                                if let Some(form) = view.form_mut(target) {
+                                    form.close_menu();
+                                }
+                                view.focus.focus(window, cx);
+                                cx.notify();
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(input_field(&field, None, p, cx))
+                .child(
+                    text_button(item_id("commit-control", &c.id), "✓", p, false)
+                        .px_1()
+                        .when(valid, |el| {
+                            el.cursor_pointer()
+                                .on_click(cx.listener(move |v, _, w, cx| click(v, w, cx)))
+                        })
+                        .when(!valid, disabled),
+                )
+                .into_any_element();
+        }
+        text_button(item_id("edit-control", &key), display.clone(), p, false)
+            .px_2()
+            .when(busy, disabled)
+            .when(!busy, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(form) = view.form_mut(target) {
+                            let field = AddressInput::inline(display.clone(), cx);
+                            field.update(cx, |input, cx| input.focus(window, cx));
+                            form.edit = Some((key.clone(), field));
+                            cx.notify();
+                        }
+                    }))
+            })
+            .into_any_element()
+    }
+
     pub(in crate::player::player_view::plugins) fn render(&self, c: &Control) -> Div {
         use Widget::*;
         let Self {
             target,
+            style,
+            ui,
             form,
             devices,
             palette: p,
@@ -278,15 +402,22 @@ impl Controls<'_> {
             c
         };
         let id = c.id.clone();
+        let locale = crate::player::locale::resolve_language(&ui.language);
+        let info = style.and_then(|s| s.field(&id));
+        let skin = Skin::from_field(info);
+        let help = info
+            .and_then(|f| f.help.as_ref())
+            .map(|h| h.for_locale(locale))
+            .unwrap_or(&c.tooltip);
         let title = div()
             .id(item_id("title", &id))
             .min_w_0()
-            .truncate()
+            .flex_1()
             .child(c.label.clone());
-        let title = if c.tooltip.is_empty() {
+        let title = if help.is_empty() {
             title
         } else {
-            tooltip(title, c.tooltip.clone(), p)
+            tooltip(title, help.to_string(), p)
         };
         let row = div()
             .flex_none()
@@ -298,12 +429,11 @@ impl Controls<'_> {
         let mut column = div().flex_none().flex().flex_col().gap_1().py_1();
         let toggle = |id: String| {
             cx.listener(move |this, _, _, cx| {
-                if let Some(form) = this.form_mut(target) {
-                    if let Some(open) = form.sections.get_mut(&id) {
-                        *open = !*open;
-                    } else {
-                        form.menu = (form.menu.as_ref() != Some(&id)).then(|| id.clone());
-                    }
+                if let Some(form) = this.form_mut(target)
+                    && let Some(open) = form.sections.get_mut(&id)
+                {
+                    *open = !*open;
+                    form.close_menu();
                     cx.notify();
                 }
             })
@@ -319,6 +449,7 @@ impl Controls<'_> {
             .when(matches!(c.widget, Widget::SegmentedControl { .. }), |e| {
                 e.flex_1().min_w(px(34.)).px_1()
             })
+            .when(busy, disabled)
             .when(!busy, |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -347,35 +478,22 @@ impl Controls<'_> {
             Progress { percent } => column
                 .child(row.child(format!("{percent}%")))
                 .child(progress(&id, &c.label, *percent, p)),
-            Switch { checked } => {
-                let view = cx.weak_entity();
-                column.child(
-                    row.child(
-                        gpui_base::Switch::new(item_id("switch", &id))
-                            .accessibility_label(c.label.clone())
-                            .checked(*checked)
-                            .disabled(busy)
-                            .w(px(34.))
-                            .h(px(19.))
-                            .p(px(3.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .bg(if *checked { p.accent } else { p.line })
-                            .when(*checked, |el| el.justify_end())
-                            .child(div().size(px(13.)).rounded_full().bg(if *checked {
-                                p.strong
-                            } else {
-                                p.text
-                            }))
-                            .on_change(move |checked, _, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.change_control(target, id.clone(), checked.to_string(), cx)
-                                });
-                            }),
-                    ),
-                )
-            }
+            Switch { checked } => column.child(
+                row.child(
+                    Toggle::new(
+                        item_id("switch", &id),
+                        c.label.clone(),
+                        *checked,
+                        p,
+                        cx,
+                        move |v, value, _, cx| {
+                            v.change_control(target, id.clone(), value.to_string(), cx)
+                        },
+                    )
+                    .skin(skin)
+                    .disabled(busy),
+                ),
+            ),
             Slider {
                 value,
                 min,
@@ -390,7 +508,7 @@ impl Controls<'_> {
                         value: *value,
                         channel: None,
                     }
-                    .slider(target, id, p, cx),
+                    .slider(target, id, busy, p, cx),
                 ),
             ),
             NumberInput {
@@ -401,15 +519,17 @@ impl Controls<'_> {
             } => {
                 let button = |label: &'static str, v: i32| {
                     let key = id.clone();
-                    text_button(item_id(label, &key), label, p, false).when(
-                        !busy && (*min..=*max).contains(&v) && v.abs_diff(*value) == *step,
-                        |el| {
+                    let enabled =
+                        !busy && (*min..=*max).contains(&v) && v.abs_diff(*value) == *step;
+                    text_button(item_id(label, &key), label, p, false)
+                        .px_2()
+                        .when(!enabled, disabled)
+                        .when(enabled, |el| {
                             el.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.change_control(target, key.clone(), v.to_string(), cx)
                                 }))
-                        },
-                    )
+                        })
                 };
                 column.child(
                     row.child(
@@ -418,7 +538,7 @@ impl Controls<'_> {
                             .items_center()
                             .gap_2()
                             .child(button("−", value.saturating_sub_unsigned(*step)))
-                            .child(value.to_string())
+                            .child(self.editable_value(c, value.to_string()))
                             .child(button("+", value.saturating_add_unsigned(*step))),
                     ),
                 )
@@ -430,63 +550,110 @@ impl Controls<'_> {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(format!("#{rgb:06X}"))
+                            .child(self.editable_value(c, format!("#{rgb:06X}")))
                             .child(div().size(px(18.)).rounded(px(5.)).bg(gpui::rgb(*rgb))),
                     ),
                 );
-                for shift in [16, 8, 0] {
-                    column = column.child(
-                        div().flex().px_1().child(
-                            Range {
-                                min: 0,
-                                max: 255,
-                                step: 1,
-                                value: ((rgb >> shift) & 255) as i32,
-                                channel: Some((*rgb, shift)),
+                if !busy {
+                    let key = format!("guest-{id}");
+
+                    let picker = PlayerView::color_picker(
+                        &key,
+                        gpui::rgb(*rgb),
+                        false,
+                        false,
+                        p,
+                        cx,
+                        move |v, color, done, cx| {
+                            if done {
+                                v.change_control(
+                                    target,
+                                    id.clone(),
+                                    crate::player::theme::picker::hex(color, false),
+                                    cx,
+                                );
                             }
-                            .slider(target, id.clone(), p, cx),
-                        ),
+                        },
                     );
+                    column = column.child(picker);
                 }
                 column
             }
-            SegmentedControl { index, options } => column.child(row).child(
-                div().flex().flex_wrap().gap_1().children(
-                    options
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| option(i, s.clone(), i == *index)),
-                ),
-            ),
-            Select { index, .. } | DevicePicker { index } => {
-                let choices = if let Select { options, .. } = &c.widget {
-                    options.as_slice()
-                } else {
-                    devices
-                };
-                let label = choices
-                    .get(*index)
-                    .or_else(|| choices.first())
-                    .cloned()
-                    .unwrap_or_default();
-                column = column.child(
-                    row.child(
-                        text_button(item_id("select", &id), format!("{label}  ▾"), p, false)
-                            .max_w_full()
-                            .cursor_pointer()
-                            .on_click(toggle(id.clone())),
-                    ),
-                );
-                if form.menu.as_ref() == Some(&id) {
-                    column = column.children(
-                        choices
+            SegmentedControl { index, options }
+                if options.len() <= 4
+                    && options.iter().all(|s| s.chars().count() <= 12)
+                    && info.is_none_or(|f| f.choices.is_empty()) =>
+            {
+                column.child(row).child(
+                    div().flex().flex_wrap().gap_1().children(
+                        options
                             .iter()
                             .enumerate()
                             .map(|(i, s)| option(i, s.clone(), i == *index)),
-                    );
-                }
-                column
+                    ),
+                )
+            }
+            Select { index, .. } | SegmentedControl { index, .. } | DevicePicker { index } => {
+                let choices = match &c.widget {
+                    Select { options, .. } | SegmentedControl { options, .. } => options.as_slice(),
+                    _ => devices,
+                };
+                let items = choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| Choice::new(s.clone()).annotated(info, &i.to_string(), locale))
+                    .collect();
+                column.child(
+                    row.child(
+                        ChoiceMenu::new(
+                            item_id("select", &id),
+                            c.label.clone(),
+                            items,
+                            *index,
+                            (ui, p),
+                            cx,
+                            move |v, i, _, cx| {
+                                v.change_control(target, id.clone(), i.to_string(), cx)
+                            },
+                        )
+                        .skin(skin)
+                        .disabled(busy),
+                    ),
+                )
             }
         }
     }
+}
+
+#[test]
+fn typed_controls_validate_partial_values_and_step_before_commit() {
+    let mut c = Control {
+        id: "value".into(),
+        label: "Value".into(),
+        tooltip: String::new(),
+        widget: Widget::NumberInput {
+            min: -10,
+            max: 10,
+            step: 2,
+            value: 0,
+        },
+    };
+    for invalid in ["-", "1", "12", "3.2"] {
+        assert!(validated_value(&c, invalid).is_none());
+    }
+    assert_eq!(validated_value(&c, " -2 ").as_deref(), Some("-2"));
+    c.widget = Widget::ColorPicker { rgb: 0 };
+    assert!(validated_value(&c, "#123").is_none());
+    assert!(validated_value(&c, "#abcDEF").is_some());
+    assert_eq!(
+        Range {
+            value: 0,
+            min: 0,
+            max: 10,
+            step: 2,
+            channel: None
+        }
+        .map(0.77),
+        "8"
+    );
 }

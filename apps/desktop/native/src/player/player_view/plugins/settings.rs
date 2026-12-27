@@ -1,9 +1,6 @@
 use std::{cell::Cell, f32::consts::FRAC_PI_2, rc::Rc, time::Duration};
 
-use gpui::{
-    Context, Div, FontWeight, Pixels, Stateful, Transformation, Window, canvas, div, prelude::*,
-    px, radians,
-};
+use gpui::{Context, Div, FontWeight, Pixels, Stateful, Window, canvas, div, prelude::*, px};
 use gpui_ce_motion::MotionState;
 use openplayer_plugin_sdk::{Permission, PluginManifest};
 use serde_json::{Value, json};
@@ -44,7 +41,7 @@ impl PlayerView {
         })
     }
 
-    fn ai_tool_details(&self, plugin: &PluginManifest, enabled: bool, chinese: bool) -> Div {
+    fn ai_tool_details(&self, plugin: &PluginManifest, enabled: bool, language: &str) -> Div {
         let p = self.palette;
         let line = div()
             .flex()
@@ -98,7 +95,7 @@ impl PlayerView {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .child(t.description.get(chinese).to_owned()),
+                            .child(t.description.for_locale(language).to_owned()),
                     )
             }))
     }
@@ -216,7 +213,7 @@ impl PlayerView {
             return self.studio_page(cx);
         }
         let ui = &self.ui;
-        let chinese = locale::resolve_language(&ui.language) == "zh-CN";
+        let language = locale::resolve_language(&ui.language);
         let panel = div()
             .flex()
             .flex_col()
@@ -303,6 +300,11 @@ impl PlayerView {
                         let motion = self.plugins.detail_motion.get(&plugin.id);
                         let progress = motion.map_or(0., |motion| motion.progress);
                         div()
+                            .id(crate::player::widgets::item_id(
+                                "installed-card",
+                                &plugin.id,
+                            ))
+                            .anchor_scroll(self.search_anchor(&format!("installed:{}", plugin.id)))
                             .flex()
                             .flex_col()
                             .overflow_hidden()
@@ -311,11 +313,11 @@ impl PlayerView {
                             .border_1()
                             .border_color(palette.line)
                             .child(
-                                self.plugin_summary(plugin, chinese, enabled, wide, progress, cx),
+                                self.plugin_summary(plugin, language, enabled, wide, progress, cx),
                             )
                             .when_some(motion, |card, motion| {
                                 card.child(motion.body(
-                                    self.plugin_details(plugin, enabled, chinese, wide, cx),
+                                    self.plugin_details(plugin, enabled, language, wide, cx),
                                     open,
                                 ))
                             })
@@ -332,7 +334,7 @@ impl PlayerView {
     fn plugin_summary(
         &self,
         plugin: &PluginManifest,
-        chinese: bool,
+        language: &str,
         enabled: bool,
         wide: bool,
         progress: f32,
@@ -340,7 +342,7 @@ impl PlayerView {
     ) -> Stateful<Div> {
         let palette = self.palette;
         let glyph = playback_controls::playback_icon(plugin);
-        let name = plugin.name.get(chinese).to_owned();
+        let name = plugin.name.for_locale(language).to_owned();
         let status = self.ui.label(if enabled {
             "plugins.enabled"
         } else {
@@ -352,12 +354,10 @@ impl PlayerView {
             palette.muted
         };
         let open = self.plugins.expanded_plugin.as_deref() == Some(plugin.id.as_str());
-        let caret = icon(
-            "chevronRight",
+        let caret = crate::player::theme::caret(
             if open { palette.accent } else { palette.muted },
-            13.,
-        )
-        .with_transformation(Transformation::rotate(radians(FRAC_PI_2 * progress)));
+            FRAC_PI_2 * progress,
+        );
         let header = div()
             .id(item_id("plugin-details", &plugin.id))
             .flex()
@@ -439,11 +439,11 @@ impl PlayerView {
         )
     }
 
-    fn plugin_details(
+    pub(super) fn plugin_details(
         &self,
         plugin: &PluginManifest,
         enabled: bool,
-        chinese: bool,
+        language: &str,
         wide: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -473,7 +473,7 @@ impl PlayerView {
                         {
                             ui.label("studio.stop").to_string()
                         } else {
-                            action.label.get(chinese).to_owned()
+                            action.label.for_locale(language).to_owned()
                         },
                         palette,
                         action.command.panel().is_some(),
@@ -499,10 +499,13 @@ impl PlayerView {
                     div()
                         .text_size(px(13.))
                         .line_height(px(19.))
-                        .child(description.get(chinese).to_owned()),
+                        .child(description.for_locale(language).to_owned()),
                 )
             })
-            .child(self.ai_tool_details(plugin, enabled, chinese))
+            .when(
+                plugin.runtime != Some(openplayer_plugin_sdk::Runtime::Theme),
+                |el| el.child(self.ai_tool_details(plugin, enabled, language)),
+            )
             .when(!wide, |el| {
                 el.when_some(plugin.author.as_ref(), |el, author| {
                     el.child(
@@ -513,30 +516,32 @@ impl PlayerView {
                     )
                 })
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .w(METADATA_LABEL_WIDTH)
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(palette.muted)
-                            .child(ui.label("plugins.permissions")),
-                    )
-                    .children(plugin.permissions.iter().map(|permission| {
-                        div()
-                            .rounded(px(5.))
-                            .bg(palette.control)
-                            .px_2()
-                            .py(px(3.))
-                            .text_size(px(11.))
-                            .child(ui.label(permission_label(*permission)))
-                    })),
-            )
+            .when(!plugin.permissions.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(METADATA_LABEL_WIDTH)
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(ui.label("plugins.permissions")),
+                        )
+                        .children(plugin.permissions.iter().map(|permission| {
+                            div()
+                                .rounded(px(5.))
+                                .bg(palette.control)
+                                .px_2()
+                                .py(px(3.))
+                                .text_size(px(11.))
+                                .child(ui.label(permission_label(*permission)))
+                        })),
+                )
+            })
             .when(trusted_only, |el| {
                 let fingerprint = self
                     .plugins
@@ -622,6 +627,10 @@ impl PlayerView {
         body
     }
 
+    pub(in crate::player) fn reveal_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.plugins.expanded_plugin = None;
+        self.toggle_plugin_details(id, cx);
+    }
     pub(in crate::player::player_view) fn toggle_plugin_details(
         &mut self,
         id: &str,
@@ -668,7 +677,7 @@ pub(super) fn permission_label(permission: Permission) -> &'static str {
     }
 }
 
-fn plugin_diagnostic(language: &str, message: &str) -> String {
+pub(super) fn plugin_diagnostic(language: &str, message: &str) -> String {
     let label = |key| crate::player::locale::label(language, key);
     if let Some((prefix, detail)) = message.split_once("requires OpenPlayer ")
         && let Some(version) = detail.strip_suffix(" or newer")
@@ -690,8 +699,14 @@ fn plugin_diagnostic(language: &str, message: &str) -> String {
             label("center.unknownFeature").replace("{feature}", key)
         );
     }
-    if message == "This runtime requires Windows x64" {
-        return label("center.requiresWindows").into();
+    if let Some((prefix, platforms)) = message.split_once("Supported platforms: ") {
+        return format!(
+            "{prefix}{}",
+            label("center.supportedPlatforms").replace("{platforms}", platforms)
+        );
+    }
+    if let Some(prefix) = message.strip_suffix("This runtime requires Windows x64") {
+        return format!("{prefix}{}", label("center.requiresWindows"));
     }
     message.into()
 }
