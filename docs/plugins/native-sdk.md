@@ -1,5 +1,7 @@
 # Rust plugin SDK 3
 
+[Marketplace submission, preview images and the host-managed cache](marketplace.md)
+
 This guide describes the local SDK 3 development build. For native GPU interpolation, see the [video provider contract](video-providers.md#interpolation-providers-in-33). Select `API_VERSION_3` explicitly for API 3 packages. `API_VERSION` is 2, and API 2 packages have no AI tool access. When updating Rust source that constructs a manifest or view response with a struct literal, supply the new fields or append `..Default::default()`.
 
 ## Licensing
@@ -289,7 +291,7 @@ The [Inspector manifest](../../tools/plugin-cli/examples/inspector/manifest.json
 | Slot | Behavior |
 | --- | --- |
 | `titlebar` | A button in windowed mode. The tooltip includes the plugin name and localized action. |
-| `playerMenu` | A player context menu item. A configured shortcut appears at the right. |
+| `playerMenu` | An optional player action. Users enable individual entries in Settings → Context menu. Hiding an entry leaves shortcuts and file browser actions intact. A configured shortcut appears at the right. |
 | `browserMedia`, `browserFolder` | A context menu item for playable files or folders. Requires the `browserSelection` permission and a Wasm view requiring 2.2.0 or later. |
 | `shortcuts` | An unbound row in Settings → Shortcuts. The user picks the chord. Binding IDs use the plugin ID and action ID. Disabling the plugin removes the entry and stops dispatch. |
 | `tracks` | Existing track panel contributions remain supported. |
@@ -529,6 +531,61 @@ This API 2 extension requires a host that understands the optional `settings` ar
 
 Widgets include `toggle`, `decimal`, `font` (searchable native family grid with independent scrolling and typed names), `color` (optional array of up to eight hex `presets`), and `choices` (up to 32 `items` with a string `value` and localized `label`). A decimal step controls the buttons. Manual input accepts values within the declared limits. The host resolves bindings and permissions again when committing a change. Store secrets only through a dedicated credential flow. Preferences are ordinary, unencrypted settings.
 
+### Settings presentation in SDK 3.9
+
+Use [`settingsUi`](../../crates/openplayer-plugin-sdk/src/settings_ui.rs) to group preferences on a player settings page or add hints to declared fields. This optional manifest object requires API 3 and a stable 3.x package minimum of at least `3.9.0`. It grants no permissions. The host still checks the binding, stored value, `when` condition and required permissions. Static themes cannot declare it.
+
+This manifest fragment adds a profile to **Settings → Playback**. Merge it into a service or Wasm view that already declares `storage` and its matching action. After enabling the plugin, choose a profile there and read `settings.profile` from the service options or view fields.
+
+```json
+{
+  "apiVersion": 3,
+  "minimumHostVersion": "3.9.0",
+  "ai": { "supported": false },
+  "settings": [{
+    "id": "profile",
+    "label": { "en": "Profile", "zhCn": "预设" },
+    "default": "film",
+    "widget": {
+      "kind": "choices",
+      "items": [
+        { "value": "film", "label": { "en": "Cinema", "zhCn": "影院" } },
+        { "value": "live", "label": { "en": "Live", "zhCn": "直播" } }
+      ]
+    }
+  }],
+  "settingsUi": {
+    "section": "playback",
+    "fields": [{
+      "id": "profile",
+      "help": { "en": "Choose the default profile.", "zhCn": "选择默认预设。" },
+      "density": "compact",
+      "variant": "accent",
+      "radius": 8,
+      "choices": [{
+        "value": "film",
+        "description": { "en": "For movies and series", "zhCn": "适合电影和剧集" },
+        "icon": "frames"
+      }]
+    }]
+  }
+}
+```
+
+Supply a `section`, a nonempty `fields` list, or both. A section requires at least one `preference` setting. Choose `playback`, `appearance`, `subtitles` or `picture`. Omit the section to retain the existing placement. Subtitle style, caption suggestions and presentation toggles keep their original bindings and controls.
+
+| Field | Accepted values |
+| --- | --- |
+| `id` | An existing `settings` or `videoSettings` ID, at most once. The declaration determines order and value. Dynamic view controls keep the host style. |
+| `help` | [Localized text](#localized-manifest-text) up to 256 UTF-8 bytes per translation. |
+| `density`, `variant` | Density accepts `standard` or `compact`. Variant accepts `standard`, `subtle` or `accent`. Both default to `standard`. The host chooses colors from the active theme. |
+| `radius` | An integer from 0 through 20 logical pixels. Omit to follow the theme. |
+| `choices` | One annotation per declared choice value, up to 32. Include a localized `description` up to 128 UTF-8 bytes per translation, an `icon`, or both. Icon names are `plugin`, `frames`, `sparkles`, `subtitles`, `typography`, `camera` and `stream`. External assets and custom drawing are unsupported. |
+
+Use the exact `items[].value` string as the key for a `choices` widget. For a Windows x64 [video provider](video-providers.md), `select` and `segmentedControl` use the zero-based option index as a decimal string such as `"0"` or `"1"`. Keep these indices stable across languages. Other widget types reject choice annotations.
+
+API 2 and earlier API 3 manifests retain their wire format when this key is omitted. For Rust struct literals, use `settings_ui: None` or `..Default::default()`. Hosts before 3.9 reject the unknown key. Include the correct minimum version in [marketplace submissions](marketplace.md). For legacy GitHub catalogs, publish 3.9-only packages through a separate compatible source. A client reading a shared snapshot parses every manifest before filtering by host version, so one unknown key can invalidate the entire snapshot.
+
 ## Subtitle style commands
 
 All style commands require the `subtitleStyle` permission. Use `setSubtitleStyle` with a typed `setting` containing `property` and `value`, for example `{"type":"setSubtitleStyle","setting":{"property":"fontSize","value":42}}`.
@@ -591,3 +648,36 @@ The official catalog emits `dlssnr.opplugin.json` with package ID `dev.openplaye
 The Windows implementation calls NGX API `0x15`, feature ID `18` from Rust. Rendering and presentation share GPU resources on the playback adapter. A paused RTX 3080 Ti test measured changes in 6,644 of the 20,566 sampled pixels after enabling NR at the same timestamp and output size.
 
 For old packages and their JavaScript API, see the [SDK 1.6 reference](README.md).
+
+## Static themes and icon packs (3.7)
+
+Open **Settings → Appearance** to create a copy of an installed theme or select light and dark themes. Export a copy as an installable ZIP with exactly two root files, `plugin.opplugin.json` and `plugin.optheme`. The first contains the [SDK manifest](../../crates/openplayer-plugin-sdk/src/manifest.rs).
+
+```json
+{
+  "apiVersion": 3, "runtime": "theme", "ai": {"supported": false},
+  "minimumHostVersion": "3.7.0", "version": "1.0.0",
+  "id": "dev.example.slate", "name": {"en": "Slate", "zhCn": "岩灰"},
+  "permissions": [], "actions": []
+}
+```
+
+The second is a ZIP with UTF-8 `theme.json`, referenced artwork directly under `icons/` or `logos/` and optional `LICENSE` and `preview.webp`. No program, Skill, external fonts or network fetches run when applying a theme.
+
+```json
+{
+  "schemaVersion": 1, "kind": "complete", "appearance": "dark",
+  "colors": {"surface": "#151920", "text": "#edf3ff", "accent": "#6cd3e8"},
+  "controls": {"radius": 10, "panelOpacity": 0.88},
+  "icons": {"play": "icons/play.svg", "plugin:dev.example.notes:toolbar": "icons/pen.png"},
+  "multicolor": ["plugin:dev.example.notes:toolbar"], "license": "MIT"
+}
+```
+
+For a source project, place the manifest in `manifest.json` beside `theme.json`, `icons/`, `logos/` and any license notice. Run `cargo run --locked -p openplayer-plugin -- package <project> <output-directory>` from the workspace root. The CLI validates the project and builds the two-file package without a Rust guest or Skill.
+
+Include both named files when using this example. A palette can omit artwork. Use `colors` for a palette only, `icons` for artwork only, `complete` or `mixed` for a combined design. The [theme types](../../crates/openplayer-plugin-sdk/src/theme.rs) define the exact color tokens and metric ranges. Colors accept #RGB, #RRGGBB and #RRGGBBAA. A separate icon pack takes precedence over the same slots in the active theme. For plugin buttons the host looks up `plugin:<id>:toolbar`, then `plugin:<id>:icon`, then the plugin's 24×24 SVG path or built-in fallback. List slots with MCP `theme_list`. The host tints alpha masks except for keys in `multicolor`. Global plugin panel opacity applies unless a plugin declares its own value.
+
+Use SVG, PNG or WebP. Keep ordinary SVG files within 512 KiB and logo SVG files within 2 MiB. Raster assets are limited to 4 MiB each and 32 megapixels combined (32 × 1024² pixels). The host checks file contents, XML structure, local references, cycles and drawing complexity before rendering. Script, external URLs, DTD and nested images are rejected. Keep the theme description within 256 KiB, the payload within 16 MiB compressed, 64 MiB expanded and 512 resource files. See [the validator](../../crates/openplayer-plugin-runtime/src/theme.rs) and [SVG checks](../../crates/openplayer-plugin-runtime/src/theme/vector.rs). Respect the original asset licenses when sharing.
+
+Use the existing `Widget::ColorPicker { rgb }` in a guest form for the native color picker. A completed gesture returns a six-digit hex value with a leading #. No permission is needed for the widget. Publish static themes in catalog v5 with a matching `.optheme` asset and verified digest. Catalog v4 remains available to 3.6 hosts.

@@ -5,11 +5,65 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,
         "required":required,"additionalProperties":false}})
 }
+pub fn window_properties() -> Value {
+    json!({"displayId":{"type":"string","description":"From display_list. Omit x/y to center on this display."},
+        "x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0},
+        "state":{"enum":["normal","maximized","minimized","fullscreen","restore"]}})
+}
 pub fn core_tools(local_media: bool, plugins: bool) -> Vec<Value> {
     let generation = json!({"type":"integer","description":"mediaGeneration from player_state"});
     let path =
         json!({"type":"string","description":"Absolute local path without parent traversal"});
     let mut list = vec![
+        tool(
+            "display_list",
+            "Available displays and logical work areas for the target desktop.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "window_get",
+            "Read current window bounds, display, DPI, state and layout preference.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "window_set",
+            "Set position and size in logical desktop coordinates or change window state. Does not replace saved layout. Wayland manages position. Verify via window_get.",
+            window_properties(),
+            &[],
+        ),
+        tool(
+            "window_layout",
+            "Read or toggle automatic layout memory for empty windows. reset clears the stored position. No video resize is recorded.",
+            json!({"enabled":{"type":"boolean"},"reset":{"type":"boolean"}}),
+            &[],
+        ),
+        tool(
+            "theme_list",
+            "Read installed themes, current choices, supported color tokens and icon slots.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "theme_apply",
+            "Select a theme, system light/dark pair, independent icons or accent. Use null for icons/accent to reset.",
+            json!({
+            "selected":{"type":"string"},"light":{"type":"string"},"dark":{"type":"string"},"icons":{"type":["string","null"]},"accent":{"type":["string","null"]},
+            "panelOpacity":{"type":["number","null"],"minimum":0,"maximum":1},"tintAppIcon":{"type":"boolean"}}),
+            &[],
+        ),
+        tool(
+            "theme_design",
+            "Manage an isolated theme draft. Actions create, import and edit keep changes in memory. Preview is reversible. Save installs a personal copy. Export writes a new local .opplugin. Use plugin_install for marketplace packages.",
+            json!({
+            "action":{"enum":["create","import","edit","get","preview","cancel","inspect","repair","export","save","open"]},
+            "base":{"type":"string"},"path":path,"name":{"type":"string"},"author":{"type":"string"},"license":{"type":"string"},"description":{"type":"string"},"version":{"type":"string"},
+            "kind":{"enum":["complete","icons","colors","mixed"]},"appearance":{"enum":["dark","light"]},"colors":{"type":"object","description":"Map theme color tokens to #RRGGBB or #RRGGBBAA. Null resets a token."},
+            "controls":{"type":"object","description":"radius, borderWidth, shadow, trackHeight, thumbSize, titlebarOpacity, transportOpacity, panelOpacity"},
+            "icon":{"type":"object","description":"key and absolute local path, optional original boolean. Null path removes icon."},"enabled":{"type":"boolean"}}),
+            &["action"],
+        ),
         tool(
             "player_close",
             "Close one desktop normally. Refuses active recordings and exports. Optional mediaGeneration guards against a changed video.",
@@ -63,7 +117,7 @@ pub fn core_tools(local_media: bool, plugins: bool) -> Vec<Value> {
         ),
     ];
     list.push(tool("setting_set","Change one setting. volume 0..1, speed 0.25..4, subtitleDelay seconds -10..10, opacity 0..1.",json!({
-                "key":{"enum":["volume","muted","speed","loop","videoFill","softwareDecode","subtitleDelay","language","titlebarOpacity","transportOpacity","quietKeyboard"]},
+                "key":{"enum":["volume","muted","speed","loop","videoFill","softwareDecode","subtitleDelay","language","titlebarOpacity","transportOpacity","panelOpacity","rememberLayout","quietKeyboard"]},
                 "value":{"type":["number","string","boolean"]}
             }),&["key","value"]));
     list.push(tool(
@@ -102,10 +156,10 @@ pub fn core_tools(local_media: bool, plugins: bool) -> Vec<Value> {
             &["plugin", "tool", "input"],
         ));
         list.push(tool("capability_call","Invoke a provider by capability. Optional caller must declare a compatible requirement.",json!({"capability":{"type":"string"},"caller":{"type":"string"},"provider":{"type":"string"},"input":{"type":"object"}}),&["capability","input"]));
-        list.push(tool("plugin_catalog", "Browse the official catalog or a configured source (owner/repository). Use path instead to inspect a local .opplugin. Returns IDs, versions, permissions and installed state.",
-            json!({"source":{"type":"string"},"path":{"type":"string"}}), &[]));
-        list.push(tool("plugin_install","Install a new plugin by id from the default or configured catalog, or with path to a local .opplugin. Pin version after inspection. New installs are enabled by default. Pass enable=false to install disabled. Never replaces an installed plugin.",
-            json!({"id":{"type":"string"},"version":{"type":"string"},"source":{"type":"string"},"path":{"type":"string"},"enable":{"type":"boolean","default":true}}), &["id"]));
+        list.push(tool("plugin_catalog", "Browse the official catalog or a configured source (owner/repository). Use path instead to inspect a local .opplugin. Page is zero-based. Pass id to inspect permissions before installing. open=true opens the native market or a detail by id. testing selects the isolated test catalog.",
+            json!({"source":{"type":"string"},"path":{"type":"string"},"id":{"type":"string"},"page":{"type":"integer","minimum":0},"open":{"type":"boolean"},"testing":{"type":"boolean"}}), &[]));
+        list.push(tool("plugin_install","Install a new plugin by id from the default or configured catalog, or with path to a local .opplugin. Pin version after inspection. New installs are enabled by default. Pass enable=false to install disabled. Never replaces an installed plugin. Local and third-party packages require version and explicit user approval before acceptRisk=true.",
+            json!({"id":{"type":"string"},"version":{"type":"string"},"source":{"type":"string"},"path":{"type":"string"},"acceptRisk":{"type":"boolean"},"testing":{"type":"boolean"},"enable":{"type":"boolean","default":true}}), &["id"]));
     }
     list
 }

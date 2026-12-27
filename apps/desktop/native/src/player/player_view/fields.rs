@@ -98,7 +98,7 @@ impl PlayerView {
                 el.w_full().flex_none()
             })
             .h(px(34.))
-            .bg(p.control)
+            .bg(p.input)
             .border_1()
             .border_color(if invalid {
                 p.danger
@@ -108,7 +108,7 @@ impl PlayerView {
                 p.line
             })
             .rounded_md()
-            .hover(move |s| s.border_color(p.accent))
+            .hover(move |s| s.border_color(p.focus))
             .child(input_field(input, Some(self.ui.label(placeholder)), p, cx))
     }
 
@@ -153,7 +153,7 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        if self.ui.stream.is_some() {
+        if self.ui.stream.is_some() && !self.settings_in(window) {
             match key {
                 "escape" => self.send("closeNetworkStream", Value::Null, cx),
                 "enter" if !event.is_held => self.commit_field(EditTarget::Stream, window, cx),
@@ -165,7 +165,7 @@ impl PlayerView {
             }
             return true;
         }
-        if self.ui.settings.is_none() || !self.fields.accent.read(cx).is_focused(window) {
+        if !self.settings_in(window) || !self.fields.accent.read(cx).is_focused(window) {
             return false;
         }
         match key {

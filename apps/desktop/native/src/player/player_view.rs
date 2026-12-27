@@ -2,18 +2,22 @@
 mod cadence_probe;
 mod control;
 mod decode;
+mod designer;
 mod fields;
 mod filmstrip;
 mod input;
 mod opening;
 mod power;
 pub(super) use opening::FileRequest;
+pub(super) mod controls;
 mod media_properties;
 mod mini_player;
 mod monitor;
-mod plugins;
+pub(super) mod plugins;
 mod quick_open;
+pub(super) use quick_open::browser_cache_bytes;
 mod search_box;
+mod settings_window;
 mod timeline;
 mod update_flow;
 mod volume;
@@ -94,13 +98,17 @@ pub(super) struct PlayerView {
     #[cfg(windows)]
     retry_paint: Option<Task<()>>,
     render_updates: Option<Task<()>>,
+    #[cfg(all(test, windows))]
+    video_updates: cadence_probe::settings::VideoUpdates,
     #[cfg(windows)]
     pub(super) video_preparation: Option<super::video::Preparation>,
     #[cfg(windows)]
     preparing_video: Option<Task<()>>,
     pending_files: Option<opening::PendingFiles>,
     video_adapter: Option<u32>,
-    controller: Controller,
+    pub(super) controller: Controller,
+    pub(super) layout_editor: super::settings::layout_editor::State,
+    pub(super) preferences: super::settings::PreferencesView,
     pub(super) control: control::Control,
     plans: control::plans::Plans,
     plugins: plugins::PluginPanel,
@@ -110,10 +118,16 @@ pub(super) struct PlayerView {
     pub(super) plugin_settings_scroll: gpui::ScrollHandle,
     platform: Rc<dyn Platform>,
     pub(super) ui: Arc<UiState>,
+    designer: Option<designer::Session>,
+    pub(super) accent_expanded: bool,
     pub(super) palette: Palette,
+    pub(super) icons: super::theme::icons::IconState,
     focus: FocusHandle,
     window_handle: AnyWindowHandle,
     manually_resized: Rc<Cell<bool>>,
+    layout_changed: Rc<Cell<bool>>,
+    #[cfg(unix)]
+    suppress_layout: Instant,
     #[cfg(unix)]
     last_window_size: gpui::Size<Pixels>,
     #[cfg(unix)]
@@ -161,7 +175,6 @@ pub(super) struct PlayerView {
     single_click: Option<Task<()>>,
     last_stage_click: Option<(Instant, Point<Pixels>)>,
     pub(super) picker_open: bool,
-    pub(super) mouse_gesture: super::interaction::Gesture,
     #[cfg(all(test, windows))]
     pub(super) settings_scroll: gpui::ScrollHandle,
     pub(super) search_jump: Option<super::settings::SearchJump>,
@@ -195,7 +208,7 @@ pub(super) struct PlayerView {
 impl PlayerView {
     pub(super) fn new(
         video_adapter: Option<u32>,
-        controller: Controller,
+        mut controller: Controller,
         platform: Rc<dyn Platform>,
         update_smoke: Option<UpdateSmoke>,
         mcp_request: Option<String>,
@@ -239,6 +252,12 @@ impl PlayerView {
             }
         })
         .detach();
+        controller.system_theme(window.appearance());
+        cx.observe_window_appearance(window, |v, window, cx| {
+            v.controller.system_theme(window.appearance());
+            v.apply(v.controller.snapshot(), cx, true);
+        })
+        .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 // Keep the active editor when returning from another app to paste.
@@ -258,6 +277,25 @@ impl PlayerView {
             cx.notify();
         })
         .detach();
+        let layout_changed = Rc::new(Cell::new(false));
+        let owner = cx.weak_entity();
+        let main = window.window_handle();
+        cx.observe_displays(move |_, cx| {
+            let owner = owner.clone();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |v, _| {
+                    v.layout_changed.set(false);
+                    #[cfg(unix)]
+                    {
+                        v.suppress_layout = Instant::now() + Duration::from_millis(700);
+                    }
+                });
+                let _ = main.update(cx, |_, window, cx| {
+                    super::window_layout::placement::rescue(window, cx)
+                });
+            });
+        })
+        .detach();
         cx.observe_window_bounds(window, |view, window, cx| {
             #[cfg(unix)]
             {
@@ -269,11 +307,30 @@ impl PlayerView {
                 {
                     view.manually_resized.set(true);
                 }
+                if window.is_window_active() && Instant::now() > view.suppress_layout {
+                    view.layout_changed.set(true);
+                }
                 view.last_window_size = current;
             }
             #[cfg(windows)]
             if let Some(renderer) = &mut view.renderer {
                 renderer.display_changed(window);
+            }
+            if view.layout_changed.replace(false)
+                && view.ui.layout.enabled
+                && view.ui.media.is_none()
+                && !view.ui.loading
+                && !view.ui.loaded
+                && view.pending_files.is_none()
+                && !view.controller.has_queue()
+                && let Some(saved) = super::window_layout::placement::snapshot(window, cx)
+            {
+                view.controller
+                    .set_layout(super::window_layout::placement::Layout {
+                        enabled: true,
+                        saved: Some(saved),
+                    });
+                view.ui = view.controller.snapshot();
             }
             view.schedule_window_fit(cx)
         })
@@ -290,6 +347,8 @@ impl PlayerView {
             #[cfg(windows)]
             retry_paint: None,
             render_updates: None,
+            #[cfg(all(test, windows))]
+            video_updates: Default::default(),
             #[cfg(windows)]
             video_preparation: None,
             #[cfg(windows)]
@@ -306,12 +365,18 @@ impl PlayerView {
             plugin_settings_scroll: gpui::ScrollHandle::new(),
             platform,
             fields: fields::PlayerFields::new(&ui, cx),
+            designer: None,
+            accent_expanded: false,
             palette: palette_for(&ui),
+            icons: Default::default(),
             playback_clock: PlaybackClock::new(&ui),
             ui,
             focus,
             window_handle: window.window_handle(),
-            manually_resized: observe_manual_resize(window),
+            manually_resized: observe_manual_resize(window, layout_changed.clone()),
+            layout_changed,
+            #[cfg(unix)]
+            suppress_layout: Instant::now() + Duration::from_millis(500),
             #[cfg(unix)]
             last_window_size: window.viewport_size(),
             #[cfg(unix)]
@@ -355,10 +420,11 @@ impl PlayerView {
             single_click: None,
             last_stage_click: None,
             picker_open: false,
-            mouse_gesture: Default::default(),
             #[cfg(all(test, windows))]
             settings_scroll: Default::default(),
             search_jump: None,
+            layout_editor: Default::default(),
+            preferences: Default::default(),
             settings_search: search_box::SearchBox::new(false, cx),
             market_search: search_box::SearchBox::new(true, cx),
             quick_open: None,
@@ -392,6 +458,15 @@ impl PlayerView {
         view
     }
 
+    // Settings and other windows also render this entity. WeakEntity::update_in
+    // follows its most recent window, which can change between video frames.
+    // Always route playback work through the stable root of the main window.
+    fn playback_window(&self) -> gpui::WindowHandle<Self> {
+        self.window_handle
+            .downcast()
+            .expect("PlayerView is the playback window root")
+    }
+
     fn sync_playback_core(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.controller.should_release_playback_core() {
             self.render_updates = None;
@@ -419,9 +494,10 @@ impl PlayerView {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Closed) => None,
                 Err(TryRecvError::Empty) => {
-                    self.preparing_video = Some(cx.spawn_in(window, async move |view, cx| {
+                    let player = self.playback_window();
+                    self.preparing_video = Some(cx.spawn(async move |_, cx| {
                         let ready = work.await.ok();
-                        let _ = view.update_in(cx, |view, window, cx| {
+                        let _ = player.update(cx, |view, window, cx| {
                             view.preparing_video = None;
                             // No media was sent to the worker. Always attach to the
                             // current pending request, never resurrect a stopped item.
@@ -477,12 +553,10 @@ impl PlayerView {
         match prepared {
             Ok((renderer, mut updates)) => {
                 self.renderer = Some(renderer);
-                self.render_updates = Some(cx.spawn_in(window, async move |view, cx| {
+                let player = self.playback_window();
+                self.render_updates = Some(cx.spawn(async move |_, cx| {
                     while updates.recv().await.is_some() {
-                        if view
-                            .update_in(cx, |view, window, cx| view.on_video_update(window, cx))
-                            .is_err()
-                        {
+                        if player.update(cx, Self::on_video_update).is_err() {
                             break;
                         }
                     }
@@ -499,6 +573,9 @@ impl PlayerView {
     // A GPUI paint is not guaranteed while another app has focus. Service
     // libmpv on the render thread even when the window stops receiving paints.
     fn on_video_update(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(test, windows))]
+        self.video_updates
+            .record(_window.window_handle() == self.window_handle);
         // Loading can complete well before the next transport sample.
         if self.ui.loading {
             self.controller.poll();
@@ -626,6 +703,18 @@ impl PlayerView {
             self.controller.control_blocked(),
             state.incognito != self.ui.incognito,
         );
+        // Only discard an orphaned preview, not a live marketplace trial.
+        let market_trial = self.sync_market_trial(state.preview_theme.is_some());
+        let state = if state.preview_theme.is_some()
+            && !market_trial
+            && self.designer.is_none()
+            && !self.control.has_theme_draft()
+        {
+            self.controller.preview_theme(None);
+            self.controller.snapshot()
+        } else {
+            state
+        };
         if state.incognito != self.ui.incognito {
             self.plugins.view = None;
         }
@@ -654,12 +743,17 @@ impl PlayerView {
             || self.ui.playing != state.playing
             || self.ui.advancing != state.advancing
             || self.ui.error != state.error;
+        if self.ui.media.is_none() && state.media.is_some() {
+            self.manually_resized.set(false);
+            self.layout_changed.set(false);
+        }
         self.sync_fields(&state, cx);
-        if self.ui.appearance != state.appearance
+        if self.ui.appearance_generation != state.appearance_generation
             || self.ui.titlebar_opacity != state.titlebar_opacity
             || self.ui.transport_opacity != state.transport_opacity
         {
             self.palette = palette_for(&state);
+            self.icons.update(&state, self.palette, cx);
         }
         #[cfg(windows)]
         {
@@ -686,19 +780,25 @@ impl PlayerView {
             self.private_covers = Default::default();
             self.reset_quick_previews(cx);
         }
-        if self.ui.settings != state.settings {
+        if self.ui.loaded != state.loaded || self.ui.audio_only != state.audio_only {
+            self.preferences.dirty.set(true);
+        }
+        let settings_changed = self.ui.settings != state.settings;
+        if settings_changed {
+            self.layout_editor = Default::default();
+            self.close_form(cx);
             #[cfg(all(test, windows))]
             {
                 self.settings_scroll = Default::default();
+            }
+            if state.settings.as_deref() != Some("appearance") {
+                self.accent_expanded = false;
             }
             self.search_jump = None;
             self.settings_search = search_box::SearchBox::new(false, cx);
             #[cfg(windows)]
             if state.settings.as_deref() == Some(ASSOCIATIONS) {
                 self.refresh_default_app_status(cx);
-            }
-            if state.settings.is_none() {
-                self.market_search = search_box::SearchBox::new(true, cx);
             }
         }
         self.sync_studio_state(&state);
@@ -710,11 +810,21 @@ impl PlayerView {
             self.last_activity = Instant::now();
         }
         self.ui = state;
+        if settings_changed {
+            self.sync_settings_window(cx);
+        }
+        if self.ui.settings.is_some() && language_changed {
+            self.preferences.invalidate();
+        }
+        if self.ui.settings.is_some() && (from_command || locale_changed) {
+            self.preferences.dirty.set(true);
+        }
         self.sync_playback_power(cx);
         self.sync_catalog_playback(cx);
         self.sync_text_track();
         if locale_changed {
             self.guest_language_changed();
+            self.market_language_changed(cx);
         }
         self.deliver_guest_events(view_events, cx);
         self.reconcile_track_plugin(cx);
@@ -757,6 +867,7 @@ impl PlayerView {
                     #[cfg(unix)]
                     {
                         view.expected_window_size = Some(request.0);
+                        view.suppress_layout = Instant::now() + Duration::from_millis(500);
                     }
                     view.fit_pending = false;
                     Some(request)
@@ -788,6 +899,7 @@ impl PlayerView {
         if next == self.controller.picture {
             return;
         }
+        self.preferences.invalidate();
         if let Err(e) = self.controller.adjust_picture(next) {
             eprintln!("Apply picture: {e}");
         }
@@ -904,6 +1016,12 @@ impl PlayerView {
     }
 
     pub(super) fn send(&mut self, kind: &'static str, value: Value, cx: &mut Context<Self>) {
+        if matches!(kind, "openSettings" | "openPlugins") {
+            if self.inline_settings() && kind == "openSettings" {
+                self.sync_settings_window(cx);
+            }
+            self.bring_preferences_forward(cx);
+        }
         if kind == "planAction" {
             self.plan_ui(value, cx);
             return;
@@ -927,6 +1045,20 @@ impl PlayerView {
             cx.notify();
         }
         match kind {
+            "themeDesigner" => {
+                self.open_designer(cx);
+                return;
+            }
+            "themeMarket" => {
+                self.send("settingsSection", json!("plugins"), cx);
+                self.go_to_plugin_tab(1, cx);
+                self.center_command(&json!(["category", "themes"]), cx);
+                return;
+            }
+            "themeImport" => {
+                self.import_themes(cx);
+                return;
+            }
             "center" => {
                 self.center_command(&value, cx);
                 return;
@@ -1157,7 +1289,7 @@ impl PlayerView {
         self.after_command(cx);
     }
 
-    fn after_command(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn after_command(&mut self, cx: &mut Context<Self>) {
         self.controller.poll();
         let state = self.controller.snapshot();
         self.apply(state, cx, true);
@@ -1396,19 +1528,22 @@ impl PlayerView {
             .child(minimize)
             .child(
                 // Client-area hit testing keeps Windows from showing Snap Layout on hover.
-                caption_button(maximize_icon, maximize_label).on_click(|_, window, _| {
-                    #[cfg(unix)]
-                    window.zoom_window();
-                    #[cfg(windows)]
-                    if let Ok(handle) = hwnd(window) {
-                        let show = if window.is_maximized() {
-                            SW_RESTORE
-                        } else {
-                            SW_MAXIMIZE
-                        };
-                        let _ = unsafe { ShowWindowAsync(HWND(handle as *mut c_void), show) };
-                    }
-                }),
+                caption_button(maximize_icon, maximize_label).on_click(cx.listener(
+                    |v, _, window, _| {
+                        v.layout_changed.set(true);
+                        #[cfg(unix)]
+                        window.zoom_window();
+                        #[cfg(windows)]
+                        if let Ok(handle) = hwnd(window) {
+                            let show = if window.is_maximized() {
+                                SW_RESTORE
+                            } else {
+                                SW_MAXIMIZE
+                            };
+                            let _ = unsafe { ShowWindowAsync(HWND(handle as *mut c_void), show) };
+                        }
+                    },
+                )),
             )
             .child(close)
     }
@@ -1522,6 +1657,7 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.icons.flush(window);
         if std::mem::take(&mut self.restore_quick_focus) {
             self.focus.focus(window, cx);
         }
@@ -1550,7 +1686,7 @@ impl Render for PlayerView {
         }
         let has_panel = self.ui.panel.is_some()
             || self.ui.playlist
-            || self.ui.settings.is_some()
+            || self.inline_settings()
             || self.ui.stream.is_some();
         let body_modal = self.guest_blocks_player()
             || has_panel
@@ -1593,14 +1729,15 @@ impl Render for PlayerView {
         }
         self.was_hovered = hovered;
         let idle = self.controls_idle();
-        let show_chrome = pinned
-            || (self.hidden_by_click.is_none()
-                && (self.ui.hide_delay == 0
-                    || (hovered
-                        && (!idle
-                            || self.over_controls.contains(&true)
-                            || self.volume_control.hovered()
-                            || self.filmstrip.is_some()))));
+        let show_chrome = !self.adjusting_picture()
+            && (pinned
+                || (self.hidden_by_click.is_none()
+                    && (self.ui.hide_delay == 0
+                        || (hovered
+                            && (!idle
+                                || self.over_controls.contains(&true)
+                                || self.volume_control.hovered()
+                                || self.filmstrip.is_some())))));
         if self.chrome_visible != show_chrome {
             self.transport_tick = None;
             self.chrome_visible = show_chrome;
@@ -1608,7 +1745,7 @@ impl Render for PlayerView {
         let volume_allowed = show_chrome
             && hovered
             && self.ui.context.is_none()
-            && self.ui.settings.is_none()
+            && !self.inline_settings()
             && self.ui.stream.is_none()
             && !self.has_playback_control_popup()
             && !self.picker_open
@@ -1620,14 +1757,15 @@ impl Render for PlayerView {
         if hovered && !idle {
             self.arm_idle(cx);
         }
-        if hovered && !show_chrome && self.platform.is_cursor_visible() {
+        if hovered && !modal && !show_chrome && self.platform.is_cursor_visible() {
             self.platform.hide_cursor_until_mouse_moves();
         }
         let reduced = self.reduced_motion || cx.reduce_motion();
         let now = self.clock.elapsed();
-        if self
-            .language_reveal
-            .advance(now, reduced || self.ui.settings.is_none())
+        if self.preferences.window.is_none()
+            && self
+                .language_reveal
+                .advance(now, reduced || self.ui.settings.is_none())
             && window.visibility().is_visible()
         {
             window.request_animation_frame();
@@ -1641,9 +1779,15 @@ impl Render for PlayerView {
             self.chrome_alpha = chrome.target().alpha();
         }
         let panel = motion(&mut self.panel_motion, now, has_panel, reduced, window);
-        let section_motion =
-            self.settings_entrance
-                .frame(self.ui.settings.as_ref(), now, reduced, window);
+        let section_motion = self.settings_entrance.frame(
+            self.ui
+                .settings
+                .as_ref()
+                .filter(|_| self.preferences.window.is_none()),
+            now,
+            reduced,
+            window,
+        );
         let media_motion =
             self.media_panel_entrance
                 .frame(self.ui.panel.as_ref(), now, reduced, window);
@@ -1653,7 +1797,9 @@ impl Render for PlayerView {
             reduced,
             window,
         );
-        self.animate_plugin_details(now, reduced, window, cx);
+        if self.preferences.window.is_none() {
+            self.animate_plugin_details(now, reduced, window, cx);
+        }
         let playback_popup_motion = self.sample_playback_control_popup(now, reduced, window);
 
         let view = cx.weak_entity();
@@ -2001,7 +2147,9 @@ impl Render for PlayerView {
         if self.media_properties.is_some() {
             overlay = overlay.child(self.media_properties_view(window, cx));
         }
-        if let Some(panel) = self.package_overlay(window, cx) {
+        if self.preferences.window.is_none()
+            && let Some(panel) = self.package_overlay(window, cx)
+        {
             overlay = overlay.child(panel);
         }
         root.child(deferred(overlay).priority(1))
@@ -2019,7 +2167,7 @@ fn selected_video_track(state: &UiState) -> Option<i32> {
 
 fn palette_for(state: &UiState) -> Palette {
     Palette::new(
-        state.appearance.as_ref(),
+        state.appearance.as_deref(),
         state.titlebar_opacity,
         state.transport_opacity,
     )

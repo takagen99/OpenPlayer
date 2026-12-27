@@ -1,4 +1,5 @@
 mod packages;
+mod store;
 use super::{PlayerView, playback_controls, settings::permission_label, updates::UpdateStatus};
 use crate::player::updates::DownloadProgress;
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
     plugins::PluginRegistry,
 };
 use anyhow::{Context as _, Result, ensure};
-use gpui::{Animation, AnimationExt, Context, Div, FontWeight, div, prelude::*, px, relative};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 use openplayer_plugin_runtime::catalog::{self, Listing};
 use openplayer_plugin_sdk::{PluginManifest, Runtime};
 use serde_json::{Value, json};
@@ -134,7 +135,7 @@ impl PlayerView {
 pub(super) const OFFICIAL: &str = "AreChen/openplayer-plugins";
 pub(super) const SOURCES: &str = "center:repositories";
 
-const CATEGORIES: [&str; 7] = [
+const CATEGORIES: [&str; 9] = [
     "all",
     "ai",
     "subtitles",
@@ -142,9 +143,21 @@ const CATEGORIES: [&str; 7] = [
     "capture",
     "stream",
     "tools",
+    "themes",
+    "icons",
 ];
 
 fn categories(plugin: &PluginManifest) -> Vec<&'static str> {
+    if plugin.runtime == Some(Runtime::Theme) {
+        return vec![if matches!(
+            plugin.id.as_str(),
+            "dev.openplayer.theme.outline" | "dev.openplayer.theme.rounded"
+        ) {
+            "icons"
+        } else {
+            "themes"
+        }];
+    }
     use openplayer_plugin_sdk::Permission::*;
     let has = |permission| plugin.permissions.contains(&permission);
     let mut tags = Vec::new();
@@ -169,11 +182,14 @@ fn categories(plugin: &PluginManifest) -> Vec<&'static str> {
     tags
 }
 
-fn matches_listing(item: &Listing, tags: &[&str], query: &crate::player::search::Query) -> bool {
+fn matches_manifest(
+    m: &PluginManifest,
+    tags: &[&str],
+    query: &crate::player::search::Query,
+) -> bool {
     if query.is_empty() {
         return true;
     }
-    let m = &item.manifest;
     let mut terms = vec![m.id.as_str(), m.author.as_deref().unwrap_or(""), &m.version];
     terms.extend(m.name.translations());
     if let Some(description) = &m.description {
@@ -195,9 +211,16 @@ fn matches_listing(item: &Listing, tags: &[&str], query: &crate::player::search:
                 .map(|lang| crate::player::locale::label(lang, &key)),
         );
     }
-    let source = item.source();
+    let source = manifest_source(m);
     terms.push(&source);
     query.matches(&terms.join(" "))
+}
+
+fn manifest_source(m: &PluginManifest) -> String {
+    m.repository
+        .as_ref()
+        .map(|r| format!("{}/{}", r.owner, r.name))
+        .unwrap_or_else(|| "OpenPlayer SDK".into())
 }
 
 #[test]
@@ -213,21 +236,22 @@ fn catalog_search_includes_translated_names_actions_and_tags() {
     let tag = crate::player::locale::label("de-DE", "search.tools");
     assert!(!tag.is_empty());
     let query = Query::new(&format!("検査 examiner {tag}"));
-    assert!(matches_listing(&listing, &["tools"], &query));
-    assert!(!matches_listing(&listing, &[], &query));
+    assert!(matches_manifest(&listing.manifest, &["tools"], &query));
+    assert!(!matches_manifest(&listing.manifest, &[], &query));
 }
 
 enum CatalogEvent {
     Started(String),
     Finished(Result<Vec<Listing>>),
+    Page(catalog::market::Snapshot, Vec<catalog::market::Card>),
 }
 
 #[derive(Default)]
 pub(super) struct Center {
     pub(super) page: u8,
     installation: Option<Installation>,
-    category: usize,
-    show_sources: bool,
+    store: store::Store,
+    pub(super) review_update: Option<String>,
     show_all_platforms: bool,
     pub(super) sources: Vec<String>,
     entries: Vec<Listing>,
@@ -241,6 +265,9 @@ pub(super) struct Center {
     version: u64,
 }
 impl Center {
+    pub(super) fn testing(&self) -> bool {
+        self.store.testing
+    }
     #[cfg(all(test, windows))]
     pub(super) fn stage_loading(&mut self) {
         self.fetching = true;
@@ -254,11 +281,14 @@ impl Center {
             include_bytes!("../../../../../../../crates/openplayer-plugin-runtime/tests/fixtures/inspector.wasm"),
         ).expect("Inspector test fixture")];
     }
-    pub(super) fn init(&mut self, sources: Option<String>) {
+    pub(super) fn init(&mut self, sources: Option<String>, favorites: Option<String>) {
         if self.initialized {
             return;
         }
         self.initialized = true;
+        self.store.favorites = favorites
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         self.sources = sources
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
             .unwrap_or_default()
@@ -282,6 +312,7 @@ impl super::PluginPanel {
 
 impl PlayerView {
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
+        self.end_trial(cx);
         let state = &mut self.plugins.center;
         state.fetching = true;
         state.received = 0;
@@ -289,13 +320,50 @@ impl PlayerView {
         state.loading_source = OFFICIAL.to_string();
         state.version += 1;
         let version = state.version;
-        let mut sources = vec![OFFICIAL.to_owned()];
+        let testing = state.store.testing;
+        state.review_update = None;
+        self.plugins
+            .updates
+            .retain(|_, status| matches!(status, UpdateStatus::Installing));
+        state.store.reset();
+        state.entries.clear();
+        let signed = catalog::market::configured(testing);
+        let lang = crate::player::locale::resolve_language(&self.ui.language);
+        let cache = self
+            .controller
+            .plugin_directory()
+            .with_file_name("market-state");
+        let mut sources = if signed {
+            vec![]
+        } else {
+            vec![OFFICIAL.to_owned()]
+        };
         sources.extend(state.sources.iter().cloned());
         cx.notify();
         self.plugins.message = None;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         cx.background_executor()
             .spawn(async move {
+                if signed {
+                    let load = || -> Result<()> {
+                        let snapshot = catalog::market::Snapshot::open(&cache, testing)?;
+                        let mut unique = std::collections::HashSet::new();
+                        for n in 0..snapshot.pages() {
+                            let page = snapshot.page(n, lang)?;
+                            ensure!(
+                                page.iter().all(|c| unique.insert(c.id.clone())),
+                                "Duplicate market identity"
+                            );
+                            if tx.send(CatalogEvent::Page(snapshot.clone(), page)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Err(error) = load() {
+                        let _ = tx.send(CatalogEvent::Finished(Err(error)));
+                    }
+                }
                 for source in sources {
                     if tx.send(CatalogEvent::Started(source.clone())).is_err() {
                         break;
@@ -317,8 +385,15 @@ impl PlayerView {
                             return false;
                         }
                         match event {
+                            CatalogEvent::Page(snapshot, items) => {
+                                center.store.snapshot = Some(snapshot);
+                                center.received += items.len();
+                                center.store.add_cards(items);
+                                if center.store.link.is_some() {
+                                    v.follow_market_link(cx);
+                                }
+                            }
                             CatalogEvent::Started(source) => {
-                                found.clear();
                                 center.loading_source = source;
                             }
                             CatalogEvent::Finished(Ok(items)) => {
@@ -328,7 +403,16 @@ impl PlayerView {
                                     .retain(|item| !item.source().eq_ignore_ascii_case(source));
                                 for item in items {
                                     let id = &item.manifest.id;
-                                    if !found.insert(id.clone()) {
+                                    if !found.insert(id.clone())
+                                        || center.store.card(id).is_some()
+                                        || center
+                                            .store
+                                            .snapshot
+                                            .as_ref()
+                                            .is_some_and(|s| s.revoked(id))
+                                        || (id.starts_with("dev.openplayer.")
+                                            && !source.eq_ignore_ascii_case(OFFICIAL))
+                                    {
                                         continue;
                                     }
                                     if let Some(update) = v
@@ -365,6 +449,7 @@ impl PlayerView {
             let _ = owner.update(cx, |v, cx| {
                 if v.plugins.center.version == version {
                     v.plugins.center.fetching = false;
+                    v.follow_market_link(cx);
                     cx.notify();
                 }
             });
@@ -387,14 +472,15 @@ impl PlayerView {
             state.confirm = None;
         }
         match op {
-            "sources" => state.show_sources = !state.show_sources,
-            "platforms" => state.show_all_platforms = !state.show_all_platforms,
-            "category" => {
-                state.category = CATEGORIES
-                    .iter()
-                    .position(|tag| *tag == id)
-                    .unwrap_or_default();
+            "useTheme" => {
+                self.send("theme", json!(id), cx);
+                return;
             }
+            "tab" if id == "1" => {
+                self.open_store(cx);
+                return;
+            }
+            "platforms" => state.show_all_platforms = !state.show_all_platforms,
             "tab" => {
                 state.page = id.parse::<u8>().unwrap_or(0).min(2);
                 self.plugins.expanded_plugin = None;
@@ -474,6 +560,9 @@ impl PlayerView {
                     else {
                         return;
                     };
+                    if !state.store.approved(&item) {
+                        return;
+                    }
                     Some(item)
                 } else {
                     None
@@ -483,7 +572,11 @@ impl PlayerView {
                     .updates
                     .iter()
                     .filter_map(|(id, status)| {
-                        if let UpdateStatus::Available(u) = status {
+                        if let UpdateStatus::Available(u) = status
+                            && registry
+                                .plugin(id)
+                                .is_some_and(|m| !u.needs_review(m, OFFICIAL))
+                        {
                             Some((id.clone(), (**u).clone()))
                         } else {
                             None
@@ -499,6 +592,27 @@ impl PlayerView {
                     self.plugins.studio.revoke();
                     self.plugins.model_transfer = None;
                 }
+                if op == "all" && updates.is_empty() {
+                    self.plugins.message = Some(
+                        self.ui
+                            .label(
+                                if self
+                                    .plugins
+                                    .updates
+                                    .values()
+                                    .any(|s| matches!(s, UpdateStatus::Available(_)))
+                                {
+                                    "center.risk"
+                                } else {
+                                    "center.noUpdates"
+                                },
+                            )
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let testing = state.store.testing;
                 let target = item.as_ref().map(|i| &i.manifest);
                 let fresh = target.is_some_and(|m| registry.plugin(&m.id).is_none());
                 let target_id = target.map(|m| m.id.clone()).unwrap_or_default();
@@ -529,12 +643,34 @@ impl PlayerView {
                             "rollback" => registry.rollback(&root, &id)?,
                             "install" => {
                                 let item = item.context("Missing item")?;
+                                if catalog::market::configured(testing) {
+                                    let snap = catalog::market::Snapshot::open(
+                                        &root.with_file_name("market-state"),
+                                        testing,
+                                    )?;
+                                    if item.source().eq_ignore_ascii_case(OFFICIAL)
+                                        || snap.find(&item.manifest.id)?.is_some()
+                                    {
+                                        snap.check_install(&item)?;
+                                    }
+                                }
                                 registry.install_with_progress(&root, &item, &progress)?;
                                 return Ok(item.manifest.id);
                             }
                             "all" => {
                                 let mut errors = vec![];
+                                let snapshot = catalog::market::configured(testing)
+                                    .then(|| {
+                                        catalog::market::Snapshot::open(
+                                            &root.with_file_name("market-state"),
+                                            testing,
+                                        )
+                                    })
+                                    .transpose()?;
                                 for (key, update) in updates {
+                                    if let Some(s) = &snapshot {
+                                        s.check_update(&update)?;
+                                    }
                                     if let Err(e) = registry.install_update_with_progress(
                                         &key, &update, &root, &progress,
                                     ) {
@@ -611,7 +747,7 @@ impl PlayerView {
         let row = || div().flex().flex_wrap().items_center().gap_2();
         let bar = row()
             .child(b("tab", "0", tr("installed"), state.page == 0, true))
-            .child(b("tab", "1", tr("discover"), state.page == 1, true))
+            .child(b("tab", "1", tr("market"), true, true))
             .child(b(
                 "tab",
                 "2",
@@ -682,315 +818,6 @@ impl PlayerView {
                 )));
             }
         }
-        if state.page != 1 {
-            return body;
-        }
-        let mut shown = 0;
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.search_box(true, cx))
-                    .child(b("sources", "", tr("sources"), state.show_sources, true))
-                    .child(b(
-                        "discover",
-                        "",
-                        tr(if state.fetching {
-                            "checking"
-                        } else if !state.failures.is_empty() {
-                            "retry"
-                        } else {
-                            "refresh"
-                        }),
-                        false,
-                        !state.fetching,
-                    )),
-            )
-            .child(
-                row()
-                    .child(b(
-                        "platforms",
-                        "",
-                        tr("showAllPlatforms"),
-                        state.show_all_platforms,
-                        true,
-                    ))
-                    .children(CATEGORIES.iter().enumerate().map(|(n, tag)| {
-                        b(
-                            "category",
-                            tag,
-                            self.ui.label(&format!("search.{tag}")).to_string(),
-                            n == state.category,
-                            true,
-                        )
-                    })),
-            )
-            .when(state.show_sources, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .bg(p.strong)
-                        .p_2()
-                        .rounded(px(9.))
-                        .child(
-                            row()
-                                .child(b("add", "", tr("subscribe"), false, !state.fetching))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(p.accent)
-                                        .child(OFFICIAL),
-                                )
-                                .children(state.sources.iter().map(|name| {
-                                    b("forget", name, format!("{name}  ×"), false, !state.fetching)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(p.muted)
-                                .child(tr("hint")),
-                        ),
-                )
-            });
-        if state.fetching {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(12.))
-                    .bg(p.strong)
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
-                                    .child(tr("loading")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(p.muted)
-                                    .child(state.loading_source.clone()),
-                            )
-                            .when(state.received > 0, |d| {
-                                d.child(div().text_size(px(12.)).text_color(p.muted).child(
-                                    tr("received").replace("{count}", &state.received.to_string()),
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .overflow_hidden()
-                            .w_full()
-                            .h(px(3.))
-                            .rounded_full()
-                            .bg(p.line)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .h_full()
-                                    .w(relative(0.30))
-                                    .rounded_full()
-                                    .bg(p.accent)
-                                    .with_animation(
-                                        "plugin-market-loading",
-                                        Animation::new(std::time::Duration::from_millis(1350))
-                                            .repeat()
-                                            .with_max_fps(30.),
-                                        |bar, delta| bar.left(relative(delta * 1.30 - 0.30)),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-        for error in &state.failures {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.danger)
-                    .child(format!("{} · {error}", tr("failed"))),
-            );
-        }
-        if !state.fetching
-            && state.failures.is_empty()
-            && state.entries.is_empty()
-            && self.plugins.message.is_none()
-        {
-            body = body.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(p.muted)
-                    .child(tr("noPackages")),
-            );
-        }
-        if !state.entries.is_empty() && state.category == 0 && self.market_search.query.is_empty() {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child(tr("versions")),
-            );
-        }
-        let language = crate::player::locale::resolve_language(&self.ui.language);
-        for (index, item) in state.entries.iter().enumerate() {
-            let compatible = item.compatible();
-            if !compatible && !state.show_all_platforms {
-                continue;
-            }
-            let plugin = &item.manifest;
-            let tags = categories(plugin);
-            if (state.category != 0 && !tags.contains(&CATEGORIES[state.category]))
-                || !matches_listing(item, &tags, &self.market_search.query)
-            {
-                continue;
-            }
-            shown += 1;
-            let installed = self
-                .plugins
-                .registry
-                .as_ref()
-                .and_then(|r| r.plugin(&plugin.id));
-            let upgrade = matches!(self.plugins.updates.get(&plugin.id),Some(UpdateStatus::Available(u)) if u.version == plugin.version)
-                && installed.is_some_and(|m| m.repository == plugin.repository);
-            let action = if !compatible {
-                b(
-                    "install",
-                    &index.to_string(),
-                    tr("unsupportedPlatform"),
-                    false,
-                    false,
-                )
-            } else if upgrade {
-                b(
-                    "upgrade",
-                    &plugin.id,
-                    self.ui
-                        .label("plugins.updateVersion")
-                        .replace("{version}", &plugin.version),
-                    true,
-                    true,
-                )
-            } else {
-                b(
-                    "install",
-                    &index.to_string(),
-                    tr(if installed.is_some() {
-                        "installed"
-                    } else {
-                        "install"
-                    }),
-                    installed.is_none(),
-                    installed.is_none(),
-                )
-            };
-            let permissions = plugin
-                .permissions
-                .iter()
-                .map(|&perm| self.ui.label(permission_label(perm)).to_string())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(p.line)
-                    .p_3()
-                    .child(
-                        row()
-                            .child(icon(
-                                playback_controls::playback_icon(plugin),
-                                p.accent,
-                                18.,
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(plugin.name.for_locale(language).to_string()),
-                            )
-                            .child(action),
-                    )
-                    .when_some(
-                        state.installation.as_ref().filter(|i| i.id == plugin.id),
-                        |el, i| el.child(self.install_status(i)),
-                    )
-                    .child(div().text_color(p.muted).text_size(px(12.)).child(format!(
-                        "{} · v{} · {} · {}",
-                        plugin.author.as_deref().unwrap_or("—"),
-                        match installed {
-                            Some(m) if upgrade => format!("{} → v{}", m.version, plugin.version),
-                            Some(m) if m.version != plugin.version =>
-                                format!("{} · {} v{}", plugin.version, tr("installed"), m.version),
-                            _ => plugin.version.clone(),
-                        },
-                        item.source(),
-                        compatibility(plugin)
-                    )))
-                    .when(!compatible, |el| {
-                        let note = if plugin.runtime == Some(Runtime::Native)
-                            || (plugin.runtime == Some(Runtime::Service)
-                                && plugin.platforms.is_empty())
-                        {
-                            tr("requiresWindows")
-                        } else {
-                            tr("supportedPlatforms")
-                                .replace("{platforms}", &plugin.platforms.join(", "))
-                        };
-                        el.child(div().text_color(p.accent).text_size(px(12.)).child(note))
-                    })
-                    .child(row().children(self.ai_tool_badge(plugin)).children(
-                        tags.iter().filter(|tag| **tag != "ai").map(|tag| {
-                            div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(p.strong)
-                                .text_color(p.accent)
-                                .text_size(px(11.))
-                                .child(self.ui.label(&format!("search.{tag}")))
-                        }),
-                    ))
-                    .when_some(plugin.description.as_ref(), |d, desc| {
-                        d.child(
-                            div()
-                                .text_size(px(13.))
-                                .child(desc.for_locale(language).to_string()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(12.))
-                            .child(permissions),
-                    ),
-            );
-        }
-        if shown == 0 && !state.fetching && !state.entries.is_empty() {
-            body = body.child(
-                div()
-                    .p_3()
-                    .text_color(p.muted)
-                    .child(self.ui.label("search.empty")),
-            );
-        }
         body
     }
     pub(super) fn package_controls(&self, plugin: &PluginManifest, cx: &Context<Self>) -> Div {
@@ -1018,6 +845,9 @@ impl PlayerView {
                     .text_color(p.muted)
                     .child(compatibility(plugin)),
             )
+            .when(self.ui.themes.iter().any(|t| t.id == *id), |row| {
+                row.child(b("useTheme", "design.apply"))
+            })
             .when(reg.updated(id), |row| {
                 row.child(b("rollback", "center.rollback"))
             })
@@ -1057,6 +887,7 @@ fn compatibility(m: &PluginManifest) -> String {
         .unwrap_or_else(|_| "—".into());
     let engine = match m.runtime {
         Some(Runtime::Wasm) => "Wasm",
+        Some(Runtime::Theme) => "Theme",
         Some(Runtime::Native) => "Native · Win64",
         Some(Runtime::Service) => "Service",
         None if m.api_version == 3 => "API 3",
