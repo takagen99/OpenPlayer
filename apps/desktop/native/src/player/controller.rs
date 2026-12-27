@@ -31,22 +31,6 @@ use crate::{
 };
 
 use self::preferences::{Preferences, storage_directory};
-use super::window_memory::{SavedWindow, WindowLaunch};
-
-/// Launch mode and remembered bounds, read before the main window opens.
-pub(super) fn window_memory() -> (WindowLaunch, Option<SavedWindow>) {
-    let stored = Preferences::new(storage_directory().join("openplayer-settings.redb"))
-        .read()
-        .unwrap_or_default();
-    let launch = stored
-        .get(preferences::WINDOW_LAUNCH)
-        .and_then(|value| WindowLaunch::parse(value))
-        .unwrap_or_default();
-    let saved = stored
-        .get(preferences::WINDOW_BOUNDS)
-        .and_then(|value| SavedWindow::parse(value));
-    (launch, saved)
-}
 
 pub(super) fn plugin_open_profile() -> PathBuf {
     storage_directory().join("plugin-open")
@@ -152,7 +136,6 @@ pub(super) struct Controller {
     playback: PlaybackSettings,
     pending_settings: PlaybackSettingsUpdate,
     settings_due: Option<Instant>,
-    saved_window: Option<SavedWindow>,
     last_history: Instant,
     cleared_at: Option<f64>,
     sidecar_tracks: Vec<i64>,
@@ -207,7 +190,6 @@ impl Controller {
             playback: PlaybackSettings::default(),
             pending_settings: PlaybackSettingsUpdate::default(),
             settings_due: None,
-            saved_window: None,
             last_history: Instant::now(),
             cleared_at: None,
             sidecar_tracks: Vec::new(),

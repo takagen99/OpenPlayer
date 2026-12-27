@@ -54,7 +54,6 @@ pub(crate) struct UiState {
     pub(super) languages: Arc<[LabeledId]>,
     pub(super) incognito: bool,
     pub(super) quiet_keyboard: bool,
-    pub(super) window_launch: super::window_memory::WindowLaunch,
     pub(super) mouse: super::interaction::MouseBindings,
     pub(super) hide_delay: u64,
     pub(super) timeline_preview: bool,
