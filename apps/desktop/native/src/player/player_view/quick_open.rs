@@ -52,6 +52,7 @@ pub(super) struct QuickOpen {
     entries: DirectoryEntries,
     filter: Filter,
     sort: Sort,
+    list_view: bool,
     show_media_favorites: bool,
     context: Option<view::QuickEntryContext>,
     toolbar_menu: Option<view::ToolbarMenu>,
@@ -179,6 +180,7 @@ impl PlayerView {
             entries: DirectoryEntries::Loading,
             filter: Filter::new(mode, options),
             sort: options.sort,
+            list_view: options.list_view,
             show_media_favorites: false,
             context: None,
             toolbar_menu: None,
@@ -429,6 +431,7 @@ impl PlayerView {
             sort: picker.sort,
             category: picker.filter.category,
             only_media: picker.filter.only_media,
+            list_view: picker.list_view,
         });
         self.schedule_samples(cx);
     }
@@ -729,6 +732,9 @@ impl PlayerView {
         if let Some(mut picker) = self.quick_open.take() {
             self.restore_quick_focus |= picker.search.take().is_some();
             picker.previews.release(cx);
+            if !self.ui.playlist {
+                self.media_details = Default::default();
+            }
         }
         self.last_stage_click = None;
         self.drag_origin = None;

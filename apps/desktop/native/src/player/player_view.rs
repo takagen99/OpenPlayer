@@ -10,11 +10,15 @@ mod opening;
 mod power;
 pub(super) use opening::FileRequest;
 pub(super) mod controls;
+mod media_details;
+pub(super) use media_details::MediaDetails;
 mod media_properties;
 mod mini_player;
 mod monitor;
 pub(super) mod plugins;
 mod quick_open;
+#[cfg(target_os = "linux")]
+mod resize_edges;
 pub(super) use quick_open::browser_cache_bytes;
 mod search_box;
 mod settings_window;
@@ -182,6 +186,7 @@ pub(super) struct PlayerView {
     market_search: search_box::SearchBox,
     quick_open: Option<QuickOpen>,
     private_covers: quick_open::PrivateCovers,
+    media_details: media_details::DetailCache,
     media_properties: Option<MediaProperties>,
     media_properties_task: Option<Task<()>>,
     restore_quick_focus: bool,
@@ -429,6 +434,7 @@ impl PlayerView {
             market_search: search_box::SearchBox::new(true, cx),
             quick_open: None,
             private_covers: Default::default(),
+            media_details: Default::default(),
             media_properties: None,
             media_properties_task: None,
             restore_quick_focus: false,
@@ -776,6 +782,11 @@ impl PlayerView {
         let refresh_monitor = self.update_monitor(&state, transition);
         self.playback_clock.update(&state);
         let view_events = self.guest_events(&state);
+        if self.ui.incognito != state.incognito
+            || (self.ui.playlist && !state.playlist && self.quick_open.is_none())
+        {
+            self.media_details = Default::default();
+        }
         if self.ui.incognito != state.incognito {
             self.private_covers = Default::default();
             self.reset_quick_previews(cx);
@@ -1516,7 +1527,7 @@ impl PlayerView {
                 }
             })),
         );
-        caption_strip(palette, 10.)
+        caption_strip(palette, 10., window)
             .child(
                 div()
                     .id("titlebar-actions")
@@ -1940,6 +1951,10 @@ impl Render for PlayerView {
             && let Some(frame) = self.renderer.as_ref().and_then(VideoRenderer::frame)
         {
             overlay = overlay.child(gpui::img(frame).absolute().inset_0().size_full());
+            #[cfg(target_os = "macos")]
+            if window.scale_factor() == 1. && !window.is_fullscreen() {
+                overlay = overlay.child(super::unix_window::video_corners());
+            }
         }
         let grid = self.video_grid(window, cx);
         let wall_open = grid.is_some();
@@ -1958,10 +1973,12 @@ impl Render for PlayerView {
             overlay = overlay.child(self.performance_monitor(window));
         }
 
+        let (browser, browser_animating) = self.quick_open_view(window, cx);
         // A stationary pointer on Windows can leave a next-frame request
         // waiting for another WM_PAINT, especially with no video or on pause.
-        // Share one wake-up for the toolbar and its popup, including exit.
-        let fade = cfg!(windows) && (chrome.is_animating() || playback_popup_motion.is_animating());
+        // Share one wake-up with browser menus, search and listing transitions.
+        let fade = cfg!(windows)
+            && (chrome.is_animating() || playback_popup_motion.is_animating() || browser_animating);
         let update_time = show_chrome
             && self.ui.advancing
             && self.ui.duration > 0.
@@ -2141,9 +2158,7 @@ impl Render for PlayerView {
         if let Some(strip) = self.render_filmstrip(preview_allowed, window, cx) {
             overlay = overlay.child(strip);
         }
-        if self.quick_open.is_some() {
-            overlay = overlay.child(self.quick_open_view(window, cx));
-        }
+        overlay = overlay.children(browser);
         if self.media_properties.is_some() {
             overlay = overlay.child(self.media_properties_view(window, cx));
         }
@@ -2152,7 +2167,10 @@ impl Render for PlayerView {
         {
             overlay = overlay.child(panel);
         }
-        root.child(deferred(overlay).priority(1))
+        let root = root.child(deferred(overlay).priority(1));
+        #[cfg(target_os = "linux")]
+        let root = root.children(resize_edges::edges(window));
+        root
     }
 }
 
@@ -2245,7 +2263,7 @@ fn motion(
     super::motion::request_frame(state.sample(transition, now, reduced), window)
 }
 
-fn caption_strip(palette: Palette, top: f32) -> Div {
+fn caption_strip(palette: Palette, top: f32, window: &Window) -> Div {
     div()
         .absolute()
         .top(px(top))
@@ -2254,7 +2272,7 @@ fn caption_strip(palette: Palette, top: f32) -> Div {
         .flex()
         .rounded(px(9.))
         .overflow_hidden()
-        .bg(palette.titlebar)
+        .map(|panel| super::widgets::chrome_fill(panel, palette.titlebar, window))
         .occlude()
 }
 
