@@ -9,89 +9,62 @@ pub(super) struct Layout {
     left: usize,
     right: usize,
     top: usize,
-    rotate: i64,
 }
 
 impl Layout {
     pub(super) fn encode(self) -> [u8; 4] {
-        [
-            self.left as u8,
-            self.right as u8,
-            self.top as u8,
-            (self.rotate / 90) as u8,
-        ]
+        [self.left as u8, self.right as u8, self.top as u8, 0]
     }
 
     pub(super) fn decode(data: [u8; 4]) -> Option<Self> {
         let [left, right, top, turns] = data.map(usize::from);
-        if left >= WIDTH / 2 || right >= WIDTH / 2 || top >= HEIGHT / 2 || turns > 3 {
+        // Older covers with rotation stored pre-transform margins. Rebuild
+        // just those entries instead of invalidating the entire cover cache.
+        if left >= WIDTH / 2 || right >= WIDTH / 2 || top >= HEIGHT / 2 || turns != 0 {
             return None;
         }
-        Some(Self {
-            left,
-            right,
-            top,
-            rotate: turns as i64 * 90,
-        })
+        Some(Self { left, right, top })
     }
 
-    pub(super) fn read(mpv: &libmpv2::Mpv) -> Self {
-        let value = |key: &str| mpv.get_property::<i64>(key).unwrap_or_default();
-        let margin = |key| value(key).clamp(0, (WIDTH / 2 - 1) as i64) as usize;
-        let left = margin("osd-dimensions/ml");
+    pub(super) fn read(
+        mpv: &libmpv2::Mpv,
+        rotation: openplayer_backend_mpv::SoftwareRotation,
+    ) -> Self {
+        use openplayer_backend_mpv::SoftwareRotation::*;
+        // The decoder hands us upright pixels. mpv reports margins in its
+        // unrotated render surface, so map the sides without resampling.
+        const LEFT: &str = "osd-dimensions/ml";
+        const RIGHT: &str = "osd-dimensions/mr";
+        const TOP: &str = "osd-dimensions/mt";
+        const BOTTOM: &str = "osd-dimensions/mb";
+        let (left, right, top) = match rotation {
+            None => (LEFT, RIGHT, TOP),
+            Clockwise => (BOTTOM, TOP, LEFT),
+            HalfTurn => (RIGHT, LEFT, BOTTOM),
+            CounterClockwise => (TOP, BOTTOM, RIGHT),
+        };
+        let margin = |key, limit: usize| {
+            mpv.get_property::<i64>(key)
+                .unwrap_or_default()
+                .clamp(0, (limit / 2 - 1) as i64) as usize
+        };
+        let left = margin(left, WIDTH);
         Self {
             left,
-            right: if left > 0 {
-                margin("osd-dimensions/mr")
-            } else {
-                0
-            },
-            top: if left == 0 {
-                value("osd-dimensions/mt").clamp(0, (HEIGHT / 2 - 1) as i64) as usize
-            } else {
-                0
-            },
-            // Only rotate when the video filter chain left a transform for
-            // the output. The software render API returns unrotated pixels.
-            rotate: value("video-out-params/rotate").rem_euclid(360),
+            right: if left > 0 { margin(right, WIDTH) } else { 0 },
+            top: if left == 0 { margin(top, HEIGHT) } else { 0 },
         }
     }
 
     pub(super) fn card(self, pixels: &[u8]) -> Vec<u8> {
-        let mut output;
-        let (mut left, mut right) = (self.left, self.right);
-        if matches!(self.rotate, 90 | 270) {
-            // Rotate only the active rectangle and fit it once into the card.
-            let w = WIDTH - left - right;
-            let h = HEIGHT - self.top * 2;
-            let dw = (HEIGHT * h / w).clamp(1, WIDTH);
-            let dh = (WIDTH * w / h).clamp(1, HEIGHT);
-            left = (WIDTH - dw) / 2;
-            right = WIDTH - left - dw;
-            output = vec![0; HEIGHT * STRIDE];
-            let src = pixels.as_chunks::<4>().0;
-            let dst = output.as_chunks_mut::<4>().0;
-            for y in 0..dh {
-                for x in 0..dw {
-                    let u = (2 * y + 1) * w / (2 * dh);
-                    let v = (2 * x + 1) * h / (2 * dw);
-                    let (sx, sy) = if self.rotate == 90 {
-                        (u, h - 1 - v)
-                    } else {
-                        (w - 1 - u, v)
-                    };
-                    dst[(y + (HEIGHT - dh) / 2) * WIDTH + x + left] =
-                        src[(sy + self.top) * WIDTH + sx + self.left];
-                }
-            }
-        } else {
-            output = pixels.to_vec();
-            if self.rotate == 180 {
-                output.as_chunks_mut::<4>().0.reverse();
-                std::mem::swap(&mut left, &mut right);
-            }
-        }
-        prepare(&mut output, left, right);
+        let mut output = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&p| (u32::from_le_bytes(p) | 0xff00_0000).to_le_bytes())
+            .collect::<Vec<_>>()
+            .into_flattened();
+        tint_edges(&mut output, self.left, self.right);
         output
     }
 }
@@ -123,11 +96,7 @@ pub(super) fn detail(pixels: &[u8], layout: Layout) -> u32 {
     (high - percentile(29)) + high.min(24) / 3
 }
 
-fn prepare(pixels: &mut [u8], left_margin: usize, right_margin: usize) {
-    // GPUI uploads BGRA directly. Make BGR0's undefined alpha opaque.
-    for alpha in pixels[3..].iter_mut().step_by(4) {
-        *alpha = 255;
-    }
+fn tint_edges(pixels: &mut [u8], left_margin: usize, right_margin: usize) {
     // Only soften large pillarboxes. Leave normal landscape frames intact.
     if left_margin.min(right_margin) < (WIDTH - HEIGHT) / 2 {
         return;
@@ -207,32 +176,27 @@ mod tests {
     }
 
     #[test]
-    fn rotation_metadata_fits_without_cropping_and_survives_round_trip() {
-        let mut pixels = vec![0; HEIGHT * STRIDE];
-        for row in pixels.as_chunks_mut::<STRIDE>().0 {
-            row[..STRIDE / 2].fill(200);
-            row[STRIDE / 2..].fill(64);
-        }
-        for rotate in [90, 180, 270] {
-            let layout = Layout {
-                rotate,
-                ..Default::default()
-            };
-            assert_eq!(Layout::decode(layout.encode()), Some(layout));
-            let upright = layout.card(&pixels);
-            assert_eq!(upright[WIDTH * 2], if rotate == 270 { 64 } else { 200 });
-            assert_eq!(
-                upright[(HEIGHT - 1) * STRIDE + WIDTH * 2],
-                if rotate == 90 { 64 } else { 200 }
-            );
+    fn only_covers_with_legacy_rotation_need_rebuilding() {
+        let upright = Layout {
+            left: 89,
+            right: 90,
+            top: 0,
+        };
+        assert_eq!(Layout::decode(upright.encode()), Some(upright));
+        for turns in 1..=3 {
+            assert!(Layout::decode([0, 0, 0, turns]).is_none());
         }
         assert!(Layout::decode([255, 0, 0, 0]).is_none());
     }
 
     #[test]
     fn portrait_backdrop_is_dimmed_without_modifying_content() {
-        let mut pixels = [90, 60, 30, 0].repeat(WIDTH * HEIGHT);
-        prepare(&mut pixels, 88, 88);
+        let pixels = Layout {
+            left: 88,
+            right: 88,
+            ..Layout::default()
+        }
+        .card(&[90, 60, 30, 0].repeat(WIDTH * HEIGHT));
         for row in pixels.as_chunks::<STRIDE>().0 {
             assert_eq!(&row[..4], &[36, 26, 16, 255]);
             assert_eq!(&row[STRIDE - 4..], &row[..4]);

@@ -25,6 +25,10 @@ pub fn create_d3d11_player() -> libmpv2::Result<Mpv> {
 fn primary(interop: Option<&str>) -> libmpv2::Result<Mpv> {
     let mpv = Mpv::with_initializer(|init| {
         init.set_option("vo", "libmpv")?;
+        // Unix playback uses the software renderer. Both Windows start-up
+        // paths use D3D11, including the fallback without a fixed interop.
+        #[cfg(unix)]
+        init.set_option("video-rotate", "no")?;
         if let Some(backend) = interop {
             let _ = init.set_option("gpu-hwdec-interop", backend);
             // With config disabled, ~~cache may have no absolute expansion.
@@ -153,6 +157,55 @@ pub fn loadfile(mpv: &Mpv, media: &Media, resume: f64) -> libmpv2::Result<()> {
         }
         Some(options) => mpv.command("loadfile", &[&media.source, "replace", &options]),
         None => mpv.command("loadfile", &[&media.source, "replace"]),
+    }
+}
+
+/// libmpv's software output can use rotated crop bounds on unrotated
+/// pixels (abort on 0.40/0.41, incorrect orientation on 0.42). Disable
+/// video-rotate before loading. Playback rotates before OSD, while independent
+/// frame reads can rotate the smaller, already scaled output directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareRotation {
+    #[default]
+    None,
+    Clockwise,
+    HalfTurn,
+    CounterClockwise,
+}
+
+impl SoftwareRotation {
+    pub fn read(mpv: &Mpv) -> Self {
+        let angle = mpv
+            .get_property::<i64>("current-tracks/video/demux-rotation")
+            .or_else(|_| mpv.get_property::<i64>("video-dec-params/rotate"))
+            .unwrap_or_default();
+        Self::from_degrees(angle)
+    }
+
+    pub fn from_degrees(angle: i64) -> Self {
+        match angle.rem_euclid(360) {
+            90 => Self::Clockwise,
+            180 => Self::HalfTurn,
+            270 => Self::CounterClockwise,
+            _ => Self::None,
+        }
+    }
+
+    pub fn sync(&mut self, mpv: &Mpv) -> libmpv2::Result<()> {
+        let rotation = Self::read(mpv);
+        if rotation == *self {
+            return Ok(());
+        }
+        match rotation {
+            Self::Clockwise => mpv.command("vf", &["add", "@op-rotate:lavfi=[transpose=clock]"])?,
+            Self::HalfTurn => mpv.command("vf", &["add", "@op-rotate:lavfi=[hflip,vflip]"])?,
+            Self::CounterClockwise => {
+                mpv.command("vf", &["add", "@op-rotate:lavfi=[transpose=cclock]"])?
+            }
+            Self::None => mpv.command("vf", &["remove", "@op-rotate"])?,
+        }
+        *self = rotation;
+        Ok(())
     }
 }
 
