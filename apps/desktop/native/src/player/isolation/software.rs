@@ -14,12 +14,16 @@ use std::{
 };
 use tokio::sync::mpsc::{self, Receiver};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests;
 
 pub(in crate::player) enum SoftwareRenderer {
     Direct(Direct),
     Worker(Arc<Worker>, Subscription),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Gpu(Arc<Worker>, Subscription, apple::Host),
 }
 
 impl SoftwareRenderer {
@@ -41,6 +45,14 @@ impl SoftwareRenderer {
         let (notice, handle) = Subscription::new(&worker.process, move || {
             let _ = tx.try_send(());
         })?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if _main {
+            let renderer = match apple::connect(&worker, handle)? {
+                Some(host) => Self::Gpu(worker, notice, host),
+                None => Self::Worker(worker, notice),
+            };
+            return Ok((renderer, rx));
+        }
         #[cfg(target_os = "macos")]
         worker.request::<()>(&(handle, _main))?;
         #[cfg(windows)]
@@ -51,6 +63,8 @@ impl SoftwareRenderer {
     pub(in crate::player) fn draw(&mut self, width: u32, height: u32) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Direct(renderer) => renderer.draw(width, height),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Gpu(worker, _keep_alive, host) => host.draw(worker, width, height),
             Self::Worker(worker, _keep_alive) => {
                 ensure!(
                     width <= 16384 && height <= 16384 && width * height <= 128 * 1024 * 1024,
@@ -95,6 +109,13 @@ pub(super) fn serve(
         }
         return Ok(());
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if main
+        && let Some(name) = io.recv::<Option<String>>()?
+        && apple::serve(io, handle, name)?
+    {
+        return Ok(());
+    }
     #[cfg(windows)]
     let mpv = Arc::new(openplayer_backend_mpv::create_viewport(false)?);
     #[cfg(target_os = "macos")]
@@ -112,7 +133,9 @@ pub(super) fn serve(
     // holding the control pipe. Service render callbacks independently in
     // the child. This mpv is local, so the renderer never reconnects to IPC.
     #[cfg(target_os = "macos")]
-    let (mut render, mut updates) = crate::player::video::SoftwareRenderer::new(mpv)?;
+    let (mut render, mut updates) = crate::player::video::SoftwareRenderer::new(mpv.clone())?;
+    #[cfg(target_os = "macos")]
+    let mut scaler = main.then(super::scaler::PlaybackScaler::default);
     // SAFETY: one newly transferred notification event, owned by the worker.
     #[cfg(windows)]
     let signal = unsafe { Signal::receive(handle) };
@@ -128,8 +151,20 @@ pub(super) fn serve(
     io.send(&())?;
     while let Ok(request) = io.recv::<Message<(u32, u32)>>() {
         match request {
+            #[cfg(windows)]
             Message::Control(request) => server.dispatch(request, io)?,
+            #[cfg(target_os = "macos")]
+            Message::Control(request) => {
+                let events = server.dispatch_with_events(request, io)?;
+                if let Some(scaler) = &mut scaler {
+                    scaler.observe(&mpv, &events);
+                }
+            }
             Message::Render((width, height)) => {
+                #[cfg(target_os = "macos")]
+                if let Some(scaler) = &mut scaler {
+                    scaler.resize(&mpv, (width, height));
+                }
                 let frame = render.draw(width, height)?;
                 io.send(&frame.is_some())?;
                 if let Some(bytes) = frame {

@@ -108,6 +108,8 @@ pub(super) use fields::EditTarget;
 pub(super) struct PlayerView {
     monitor: bool,
     decode_stats: Option<monitor::DecodeStats>,
+    #[cfg(windows)]
+    memory_monitor: Option<monitor::MemoryMonitor>,
     renderer: Option<VideoRenderer>,
     #[cfg(windows)]
     retry_paint: Option<Task<()>>,
@@ -360,6 +362,8 @@ impl PlayerView {
         let mut view = Self {
             monitor: false,
             decode_stats: None,
+            #[cfg(windows)]
+            memory_monitor: None,
             renderer: None,
             #[cfg(windows)]
             retry_paint: None,
@@ -1054,6 +1058,10 @@ impl PlayerView {
                     let keep_sampling =
                         view.controller.needs_poll() || Instant::now() < view.sample_until;
                     if !keep_sampling {
+                        #[cfg(windows)]
+                        if let Some(renderer) = &view.renderer {
+                            renderer.idle();
+                        }
                         view.sample_task = None;
                     }
                     keep_sampling
@@ -2083,7 +2091,7 @@ impl Render for PlayerView {
         if mini.is_none()
             && let Some(frame) = self.renderer.as_ref().and_then(VideoRenderer::frame)
         {
-            overlay = overlay.child(gpui::img(frame).absolute().inset_0().size_full());
+            overlay = overlay.child(frame.element(true));
             #[cfg(target_os = "macos")]
             if window.scale_factor() == 1. && !window.is_fullscreen() {
                 overlay = overlay.child(super::unix_window::video_corners());
@@ -2102,7 +2110,13 @@ impl Render for PlayerView {
                 .child(self.stage(window, cx))
                 .children(self.service_caption(show_chrome));
         }
-        if self.monitor && !wall_open && !expanded {
+        let show_monitor = self.monitor && !wall_open && !expanded;
+        #[cfg(windows)]
+        self.monitor_memory(
+            show_monitor && f32::from(window.viewport_size().height) >= 280.,
+            cx,
+        );
+        if show_monitor {
             overlay = overlay.child(self.performance_monitor(window));
         }
 

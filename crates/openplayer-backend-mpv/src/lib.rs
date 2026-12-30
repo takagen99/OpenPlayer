@@ -106,8 +106,18 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
             // In a sandbox only the PulseAudio-compatible endpoint is mounted.
             // Skip probing the desktop's private PipeWire configuration first.
             let _ = init.set_option("ao", "pulse,");
+            // PipeWire already supplies a presentation clock. Reconstructing
+            // it from PulseAudio byte counters causes periodic video stalls.
+            // Keep mpv's workaround for native and unidentified Pulse servers.
+            if std::env::var("OPENPLAYER_PIPEWIRE_PULSE").as_deref() == Ok("1") {
+                let _ = init.set_option("pulse-latency-hacks", false);
+            }
         }
         if confined {
+            // Keep the local recording preroll bounded. Unused forward cache
+            // would otherwise become additional history during normal playback.
+            // Preserve mpv's forward read-ahead and the recording cache override.
+            let _ = init.set_option("demuxer-donate-buffer", "no");
             for option in [
                 "config",
                 "load-scripts",
@@ -128,6 +138,13 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
         init.set_option("video-rotate", "no")?;
         if let Some(backend) = interop {
             let _ = init.set_option("gpu-hwdec-interop", backend);
+            // One current and one queued libmpv frame plus three in flight.
+            // D3D11 effects consume a rendered texture, never an AVFrame.
+            // This is headroom above the codec's own reference requirements.
+            #[cfg(windows)]
+            if confined && backend == "d3d11va" {
+                let _ = init.set_option("hwdec-extra-frames", 5_i64);
+            }
             // With config disabled, ~~cache may have no absolute expansion.
             // Only compiled GPU programs live here. Missing or read-only cache
             // directories must never prevent playback.
@@ -432,6 +449,41 @@ pub fn poll_events(mpv: &Mpv) -> PlaybackEvents {
         batch.push(event);
     }
     batch
+}
+
+/// The active track and clock for a live caption tick. A seek suppresses the
+/// sample so a temporary missing track cannot restart the caption session.
+#[cfg_attr(
+    any(windows, target_os = "linux", target_os = "macos"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[derive(Debug, PartialEq)]
+pub struct CaptionSample {
+    pub position: Option<f64>,
+    pub track: i64,
+}
+
+fn read_caption_sample(mpv: &libmpv2::Mpv, speech: bool) -> Option<CaptionSample> {
+    if mpv.get_property::<bool>("seeking").unwrap_or(false) {
+        return None;
+    }
+    Some(CaptionSample {
+        position: mpv
+            .get_property::<f64>("time-pos")
+            .ok()
+            .filter(|v| v.is_finite()),
+        track: mpv
+            .get_property::<i64>(if speech { "aid" } else { "sid" })
+            .unwrap_or(0),
+    })
+}
+
+pub fn caption_sample(mpv: &Mpv, speech: bool) -> Option<CaptionSample> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if mpv.isolated() {
+        return mpv.remote_caption_sample(speech);
+    }
+    read_caption_sample(local(mpv), speech)
 }
 
 pub fn clock(mpv: &Mpv, ended: bool) -> ClockSample {

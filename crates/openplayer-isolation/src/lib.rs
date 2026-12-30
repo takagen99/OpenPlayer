@@ -3,6 +3,8 @@
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[cfg(target_os = "linux")]
 mod bubblewrap;
+#[cfg(target_os = "linux")]
+pub use bubblewrap::recording_remux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -15,6 +17,10 @@ pub use linux::{Process, Signal, Subscription, read_surface, receive_fd, receive
 mod notice;
 #[cfg(windows)]
 mod process;
+#[cfg(windows)]
+mod resident;
+#[cfg(windows)]
+pub use resident::{ProcessMemory, process_memory};
 #[cfg(windows)]
 mod security;
 #[cfg(windows)]
@@ -213,6 +219,8 @@ impl Process {
     }
 }
 
+static WATCH: OnceLock<Mutex<Vec<Weak<Process>>>> = OnceLock::new();
+
 impl Process {
     /// Bound idle residency for cached workers. Reserve a worker again by
     /// clearing this deadline before issuing another request.
@@ -223,7 +231,6 @@ impl Process {
     fn supervise(self: &Arc<Self>) -> Result<()> {
         // One sleeping watchdog for all roles. Termination also releases
         // blocked reads and writes on the control channel.
-        static WATCH: OnceLock<Mutex<Vec<Weak<Process>>>> = OnceLock::new();
         let entries = WATCH.get_or_init(Default::default);
         let mut list = entries.lock().unwrap();
         if list.is_empty() {
