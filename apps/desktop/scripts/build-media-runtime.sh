@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Shared libraries for the AppImage and Intel DMG. The deb uses system libmpv.
+# Shared libraries for the AppImage. The deb uses system libmpv.
 set -euo pipefail
-scripts=$(cd "$(dirname "$0")" && pwd)
 prefix=$1
 mkdir -p "$prefix/lib/pkgconfig" "$prefix/include"
 build=$(mktemp -d)
@@ -54,13 +53,10 @@ PATCH
     ff_opts=(--disable-programs --enable-gnutls --enable-ffnvcodec --enable-nvdec --enable-nvenc --enable-cuvid
       --enable-vaapi --enable-libdrm --enable-libopus --enable-libvpx --enable-libvorbis
       --enable-libmp3lame --enable-libass --enable-libsoxr --enable-libxml2)
-    mp_opts=(-Dcuda-hwaccel=enabled -Dvaapi=enabled -Dalsa=enabled -Dpulse=enabled)
-    ;;
-  Darwin-x86_64)
-    source "$scripts/intel-media-deps.sh"
-    ff_opts=(--disable-ffplay --disable-ffprobe --enable-securetransport --enable-videotoolbox --enable-audiotoolbox
-      --extra-ldflags=-Wl,-headerpad_max_install_names)
-    mp_opts=(-Dswift-build=disabled -Dcoreaudio=enabled)
+    # The local playback worker has DRM render nodes but no X11 or Wayland
+    # socket. Require mpv's standalone VA display, not just FFmpeg's VA codec.
+    mp_opts=(-Dcuda-hwaccel=enabled -Dvaapi=enabled -Ddrm=enabled -Dvaapi-drm=enabled
+      -Dalsa=enabled -Dpulse=enabled)
     ;;
   *) echo "Unsupported media runtime target" >&2; exit 1 ;;
 esac
@@ -73,7 +69,7 @@ esac
   make -j "$jobs"
   make install
 )
-# The desktop uses libmpv's sw render API on both platforms. Decode remains hardware capable.
+# The desktop uses libmpv's sw render API. Decode remains hardware capable.
 meson_install placebo -Ddemos=false -Dvulkan=disabled -Dopengl=disabled \
   -Dglslang=disabled -Dshaderc=disabled -Dunwind=disabled
 meson_install mpv -Dcplayer=false -Dlibmpv=true -Dgl=disabled -Dvulkan=disabled \

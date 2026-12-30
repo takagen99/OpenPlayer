@@ -8,10 +8,25 @@ pub(super) const APPEARANCE: &str = "nativeThemeChoice";
 pub(super) const ACCENT: &str = "accentOverride";
 pub(super) const LANGUAGE: &str = "languageMode";
 pub(super) const INCOGNITO: &str = "incognitoMode";
+#[cfg(windows)]
+pub(super) const MEDIA_ACCESS: &str = "windowsMediaAccess";
+#[cfg(windows)]
+pub(super) const ACCESS_NOTICE: &str = "windowsSandboxNotice";
+#[cfg(target_os = "macos")]
+pub(super) const MEDIA_ACCESS: &str = "macosMediaAccess";
+#[cfg(target_os = "macos")]
+pub(super) const ACCESS_NOTICE: &str = "macosSandboxNotice";
+// A profile copied from another OS must never carry full-access consent.
+#[cfg(target_os = "linux")]
+pub(super) const MEDIA_ACCESS: &str = "linuxMediaAccess";
+#[cfg(target_os = "linux")]
+pub(super) const ACCESS_NOTICE: &str = "linuxSandboxNotice";
 pub(super) const MOUSE: &str = "stageMouseBindings";
 pub(super) const HIDE_DELAY: &str = "playbackControlsIdleSeconds";
 pub(super) const QUIET_KEYBOARD: &str = "quietKeyboardControls";
 pub(super) const TIMELINE_PREVIEW: &str = "timelinePreview";
+#[cfg(target_os = "linux")]
+pub(super) const HIGH_PRECISION_COLOR: &str = "highPrecisionColor";
 pub(super) const TITLEBAR_OPACITY: &str = "titlebarOpacity";
 pub(super) const TRANSPORT_OPACITY: &str = "transportOpacity";
 pub(super) const SHORTCUTS: &str = "nativeShortcutBindings";
@@ -168,10 +183,16 @@ impl Preferences {
                 LAYOUT,
                 LANGUAGE,
                 INCOGNITO,
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                MEDIA_ACCESS,
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                ACCESS_NOTICE,
                 QUIET_KEYBOARD,
                 MOUSE,
                 HIDE_DELAY,
                 TIMELINE_PREVIEW,
+                #[cfg(target_os = "linux")]
+                HIGH_PRECISION_COLOR,
                 TITLEBAR_OPACITY,
                 TRANSPORT_OPACITY,
                 SHORTCUTS,
@@ -215,6 +236,18 @@ impl Preferences {
 
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    // A failed access change must not sit in the normal write-behind queue
+    // and silently take effect on a later settings flush.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn commit_access(&mut self, value: Option<String>) -> anyhow::Result<()> {
+        openplayer_storage::write_settings(
+            &self.path,
+            &mut BTreeMap::from([(MEDIA_ACCESS, value)]),
+        )?;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 
     pub(super) fn load_shortcuts(&self, stored: Option<&str>) -> BTreeMap<String, String> {

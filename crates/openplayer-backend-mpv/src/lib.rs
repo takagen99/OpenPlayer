@@ -1,5 +1,21 @@
 //! mpv operations on the desktop-owned playback handle. No window or storage state.
-use libmpv2::{Mpv, events::Event};
+use libmpv2::events::Event;
+mod overlay;
+pub use overlay::measure_overlay;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod isolated;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use isolated::{Mpv, ReadValue as GetData};
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub use libmpv2::{GetData, Mpv};
+
+/// Only for direct FFI calls on locally constructed contexts.
+pub fn local(mpv: &Mpv) -> &libmpv2::Mpv {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    return mpv.local().expect("local mpv context required for FFI");
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    mpv
+}
 use libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_EOF;
 use openplayer_media::{ClockSample, Media, Track};
 
@@ -65,18 +81,46 @@ fn legacy_nvdec_only_excludes_vc1_on_older_ffmpeg() {
 
 /// Configure the main player. The caller must attach a render context before loading.
 pub fn create_player() -> libmpv2::Result<Mpv> {
-    primary(None)
+    primary(None, false)
 }
 
 /// Skip unrelated interop probes when the target is already known.
 /// The hwdec policy still selects the decoder independently.
 #[cfg(windows)]
 pub fn create_d3d11_player() -> libmpv2::Result<Mpv> {
-    primary(Some("d3d11va"))
+    primary(Some("d3d11va"), false)
 }
 
-fn primary(interop: Option<&str>) -> libmpv2::Result<Mpv> {
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub fn create_local_worker(direct: bool) -> libmpv2::Result<Mpv> {
+    primary((cfg!(windows) && direct).then_some("d3d11va"), true)
+}
+
+fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
     let mpv = Mpv::with_initializer(|init| {
+        #[cfg(target_os = "linux")]
+        if confined
+            && std::env::var_os("PULSE_SERVER").as_deref()
+                == Some(std::ffi::OsStr::new("unix:/run/pulse/native"))
+        {
+            // In a sandbox only the PulseAudio-compatible endpoint is mounted.
+            // Skip probing the desktop's private PipeWire configuration first.
+            let _ = init.set_option("ao", "pulse,");
+        }
+        if confined {
+            for option in [
+                "config",
+                "load-scripts",
+                "ytdl",
+                "autoload-files",
+                "sub-auto",
+                "audio-file-auto",
+                "access-references",
+                "terminal",
+            ] {
+                init.set_option(option, "no")?;
+            }
+        }
         init.set_option("vo", "libmpv")?;
         // Unix playback uses the software renderer. Both Windows start-up
         // paths use D3D11, including the fallback without a fixed interop.
@@ -105,6 +149,10 @@ fn primary(interop: Option<&str>) -> libmpv2::Result<Mpv> {
         let _ = init.set_option("audio-fallback-to-null", true);
         #[cfg(unix)]
         let _ = init.set_option("sws-allow-zimg", false);
+        // Linux's SW API converts every frame to BGR0. Keep the scaler and
+        // output size, but allow swscale's optimized chroma/rounding paths.
+        #[cfg(target_os = "linux")]
+        let _ = init.set_option("sws-fast", true);
         init.set_option("hwdec", "no")?;
         init.set_option("keep-open", true)?;
         init.set_option("input-default-bindings", false)?;
@@ -148,6 +196,11 @@ pub fn create_viewport(network: bool) -> libmpv2::Result<Mpv> {
             init.set_option(key, value)?;
         }
         let _ = init.set_option("audio-fallback-to-null", true);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = init.set_option("sws-allow-zimg", false);
+            let _ = init.set_option("sws-fast", true);
+        }
         #[cfg(windows)]
         let _ = init.set_option("gpu-hwdec-interop", "d3d11va");
         if network {
@@ -282,36 +335,44 @@ pub fn video_aspect_ratio(mpv: &Mpv) -> Option<f64> {
     })
 }
 
+const MAX_TRACKS: i64 = 1000;
+
 pub fn track_count(mpv: &Mpv) -> i64 {
     mpv.get_property::<i64>("track-list/count")
         .unwrap_or(0)
-        .clamp(0, 1000)
+        .clamp(0, MAX_TRACKS)
 }
 
 pub fn tracks(mpv: &Mpv) -> Vec<Track> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(tracks) = mpv.remote_tracks() {
+        return tracks;
+    }
+    read_tracks(mpv).collect()
+}
+
+fn read_tracks(mpv: &Mpv) -> impl Iterator<Item = Track> + '_ {
     let optional =
-        |prefix: &str, key: &str| mpv.get_property::<String>(&format!("{prefix}/{key}")).ok();
+        move |prefix: &str, key: &str| mpv.get_property::<String>(&format!("{prefix}/{key}")).ok();
     let count = track_count(mpv);
-    (0..count)
-        .filter_map(|index| {
-            let key = format!("track-list/{index}");
-            let id = mpv
-                .get_property::<i64>(&format!("{key}/id"))
-                .ok()?
-                .try_into()
-                .ok()?;
-            Some(Track {
-                id,
-                kind: optional(&key, "type")?,
-                title: optional(&key, "title"),
-                language: optional(&key, "lang"),
-                codec: optional(&key, "codec"),
-                selected: mpv
-                    .get_property::<bool>(&format!("{key}/selected"))
-                    .unwrap_or(false),
-            })
+    (0..count).filter_map(move |index| {
+        let key = format!("track-list/{index}");
+        let id = mpv
+            .get_property::<i64>(&format!("{key}/id"))
+            .ok()?
+            .try_into()
+            .ok()?;
+        Some(Track {
+            id,
+            kind: optional(&key, "type")?,
+            title: optional(&key, "title"),
+            language: optional(&key, "lang"),
+            codec: optional(&key, "codec"),
+            selected: mpv
+                .get_property::<bool>(&format!("{key}/selected"))
+                .unwrap_or(false),
         })
-        .collect()
+    })
 }
 
 pub fn frame_rate(mpv: &Mpv) -> Option<f64> {
@@ -327,6 +388,8 @@ pub fn frame_rate(mpv: &Mpv) -> Option<f64> {
 pub struct PlaybackEvents {
     pub load: Option<libmpv2::Result<()>>,
     pub tracks_changed: bool,
+    pub seeked: bool,
+    pub restarted: bool,
     pub file_ended: bool,
     pub eof: bool,
 }
@@ -336,6 +399,8 @@ impl PlaybackEvents {
         match event {
             Ok(Event::StartFile) => {
                 self.load = None;
+                self.seeked = false;
+                self.restarted = false;
                 self.eof = false;
             }
             Ok(Event::FileLoaded) => {
@@ -343,6 +408,11 @@ impl PlaybackEvents {
                 self.eof = false;
             }
             Ok(Event::VideoReconfig | Event::AudioReconfig) => self.tracks_changed = true,
+            Ok(Event::Seek) => {
+                self.seeked = true;
+                self.restarted = false;
+            }
+            Ok(Event::PlaybackRestart) => self.restarted = true,
             Ok(Event::EndFile(reason)) => {
                 self.file_ended = true;
                 self.eof = reason == mpv_end_file_reason_MPV_END_FILE_REASON_EOF;
@@ -365,6 +435,14 @@ pub fn poll_events(mpv: &Mpv) -> PlaybackEvents {
 }
 
 pub fn clock(mpv: &Mpv, ended: bool) -> ClockSample {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if mpv.isolated() {
+        return mpv.remote_clock(ended).unwrap_or(ClockSample {
+            paused: true,
+            eof: ended,
+            ..Default::default()
+        });
+    }
     ClockSample {
         eof: ended || mpv.get_property::<bool>("eof-reached").unwrap_or(false),
         paused: mpv.get_property("pause").unwrap_or(true),
@@ -378,6 +456,18 @@ pub fn clock(mpv: &Mpv, ended: bool) -> ClockSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_seek_invalidates_an_earlier_restart_in_the_same_poll() {
+        let mut batch = PlaybackEvents::default();
+        batch.push(Ok(Event::PlaybackRestart));
+        batch.push(Ok(Event::Seek));
+        assert!(batch.seeked && !batch.restarted);
+        batch.push(Ok(Event::PlaybackRestart));
+        assert!(batch.restarted);
+        batch.push(Ok(Event::StartFile));
+        assert!(!batch.seeked && !batch.restarted);
+    }
 
     #[test]
     fn a_new_file_supersedes_queued_eof_but_closes_the_old_recording() {

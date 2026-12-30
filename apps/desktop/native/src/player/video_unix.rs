@@ -3,13 +3,26 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use gpui::{RenderImage, Window};
 use image::{Frame, RgbaImage};
-use libmpv2::Mpv;
+use openplayer_backend_mpv::Mpv;
+
+#[path = "video_unix/preparation.rs"]
+mod preparation;
+pub(super) use preparation::{Preparation, PreparedVideo};
+
+#[derive(Debug)]
+pub(super) struct WorkerUnavailable;
+
+impl std::fmt::Display for WorkerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not initialize isolated playback")
+    }
+}
 
 use tokio::sync::mpsc::Receiver;
 
 #[path = "video_unix/worker.rs"]
 mod worker;
-use worker::SoftwareRenderer;
+pub(super) use worker::SoftwareRenderer;
 
 /// A libmpv frame is uploaded into the same GPUI scene as the transport. This also
 /// works on Wayland, where clients cannot embed another client's native window.

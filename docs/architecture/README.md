@@ -11,14 +11,34 @@ The [theme SDK](../plugins/native-sdk.md#static-themes-and-icon-packs-37) descri
 | Platform | Video presentation | Installed update |
 | --- | --- | --- |
 | Windows | D3D11 swap chain composed with the GPUI window | The verified NSIS installer closes the matching installation, updates silently and relaunches it on success. |
-| macOS | A dedicated software render thread delivers the latest libmpv frame to GPUI | The updater stages and checks the bundle, swaps it into a writable location and restarts. Read-only locations fall back to Finder. |
+| macOS | A dedicated software render thread delivers [isolated local frames](macos-isolation.md) to GPUI | The updater stages and checks the bundle, swaps it into a writable location and restarts. Read-only locations fall back to Finder. |
 | Linux | The same frame upload in a GPUI X11 or Wayland window | The Debian package uses apt with PolicyKit. The AppImage is replaced atomically. The player restarts after installation. |
 
 The release checker filters the stable GitHub releases by installed major version, architecture and package type. The download is verified against the matching SHA-256 before installation. The Linux and macOS packages ship the unified native interface starting with 2.0.1. [Updater](../../crates/openplayer-updater/src/lib.rs) · [2.0.1 release notes](../releases/v2.0.1.md)
 
+## Windows media isolation
+
+On Windows 4.0 the desktop acts as the broker for local media. [openplayer-isolation](../../crates/openplayer-isolation/src/lib.rs) starts restricted processes by default, [the mpv adapter](../../crates/openplayer-backend-mpv/src/isolated/mod.rs) routes typed commands, and [the desktop](../../apps/desktop/native/src/player/isolation/mod.rs) composes the resulting surfaces and manages captures. Network playback retains its existing path. See the [isolation model and limitations](windows-isolation.md).
+
+## macOS media isolation
+
+The [macOS broker](macos-isolation.md) passes read-only descriptors for local playback, inspection, previews and PCM extraction. Separate Seatbelt policies cover the media workers and external local FFmpeg jobs. These policies do not sandbox the whole desktop or network playback.
+
+## Linux media isolation
+
+On [Ubuntu 24.04](https://documentation.ubuntu.com/release-notes/24.04/), AppArmor may allow the namespace but deny the capabilities bubblewrap needs to initialize its isolated loopback device. If playback fails with `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`, ask the system administrator to review the distribution's `bwrap-userns-restrict` profile in the updated `apparmor-profiles` package. It permits namespace setup while denying capabilities to child programs. For an administrator-approved test on a machine without an existing bwrap profile, loading it with `sudo apparmor_parser -a /usr/share/apparmor/extra-profiles/bwrap-userns-restrict` applies until reboot or a policy reload. The policy affects other bubblewrap clients too. Neither installer changes AppArmor settings. Keep the system-wide restrictions enabled.
+
+Linux 4.0 uses [bubblewrap](../../crates/openplayer-isolation/src/bubblewrap.rs) by default for local playback, local video in plugin views, thumbnails, seek previews and media information. The Debian package depends on `bubblewrap` 0.8 or later. AppImage users also need `/usr/bin/bwrap` on the host. System policy must allow unprivileged user namespaces. If the sandbox cannot start, local playback reports an error and leaves the file closed.
+
+The [broker](../../crates/openplayer-isolation/src/linux.rs) passes read-only media descriptors over Unix sockets. The [playback worker](../../apps/desktop/native/src/player/isolation/linux.rs) renders into a host-sized shared buffer. An independent Unix stream carries fixed-size draw requests and one-byte replies so a blocking mpv property query cannot delay the next draw. Aligned frames go straight to the shared buffer. The host reads completed pixels into its own memory before passing them to GPUI.
+
+The AppImage enables VA-API through DRM render nodes and can use the system VA libraries alongside the installed driver. The primary player uses fast color conversion by default. Enable **High-precision color conversion** under **Settings → Playback** to restore the previous chroma and rounding behavior while retaining hardware decode.
+
+The playback worker can access selected GPU devices and the session’s PulseAudio-compatible socket when available. Preview workers do not receive those grants. For local screenshots and original recordings, the playback worker writes to a private staging directory. The host copies from its pre-opened file descriptor and publishes the result in the selected directory. Long recordings can temporarily use space on both filesystems. Network playback, separate transcodes, exports and external tools run outside this sandbox. **Full access** keeps separate workers but removes bubblewrap restrictions. Confirming the change in Settings → Playback → Media security restarts the player automatically once pending tasks finish. Switching back to Sandbox takes effect on the next restart. [Regression checks](regression-checks.md#playback-checks)
+
 ## Changing playback code
 
-- On macOS and Linux the [render worker](../../apps/desktop/native/src/player/video_unix/worker.rs) owns the main software context. It coalesces window resizes and frame notifications and acknowledges frames without waiting for a GPUI paint. GPUI owns image lifetimes and consumes only frames that match the current viewport.
+- On macOS and Linux the [render thread](../../apps/desktop/native/src/player/video_unix/worker.rs) coalesces window resizes and frame notifications without waiting for a GPUI paint. It uses the software context directly for network playback. For local playback on both platforms the worker process owns the context. GPUI owns image lifetimes and consumes only frames that match the current viewport.
 - Software contexts disable mpv output rotation before loading because some libmpv versions crop an unrotated buffer using rotated dimensions. Software playback and plugin views use a named video filter before subtitle compositing. The [frame reader](../../apps/desktop/native/src/player/frame_read.rs) reads orientation during preload and rotates scaled pixels, preserving the preview selection filter and paused first frame. Windows D3D11 output keeps native rotation.
 - [openplayer-media](../../crates/openplayer-media/src/lib.rs) defines media entries, tracks and clock samples. [openplayer-core](../../crates/openplayer-core/src/lib.rs) owns playback commands, queue navigation, clock decisions, pending seeks, end-of-file transitions and session privacy. Test both with `cargo test --locked -p openplayer-core -p openplayer-media` without GPUI or libmpv.
 - [openplayer-backend-mpv](../../crates/openplayer-backend-mpv/src/lib.rs) configures the main mpv instance, translates file options, batches notifications and samples playback properties. It owns [native link discovery](../../crates/openplayer-backend-mpv/build.rs). The desktop still uses mpv directly for playback controls, subtitle selection, capture and previews.
@@ -48,8 +68,8 @@ Use Rust 1.101.0 from the repository toolchain file. Commands run from the repos
 | Platform | Prerequisites | Build an installer |
 | --- | --- | --- |
 | Windows x64 | Restore the pinned libmpv runtime, set PATH, install NSIS. [Windows instructions](../windows-gpui.md) | `./apps/desktop/scripts/build-windows.ps1` |
-| macOS | Xcode tools, Homebrew mpv and pkg-config for local builds. [CI restores a verified runtime on Intel](../native-deps/README.md) | The [packaging action](../../.github/actions/build-desktop-packages/action.yml) creates an app bundle, embeds its dylibs, signs it and builds a DMG. |
 | Linux x64 or ARM64 | [Distribution development packages](../../apps/desktop/scripts/install-linux-build-deps.sh) and a Vulkan driver | `bash apps/desktop/scripts/build-linux.sh` creates a .deb and an AppImage for the machine's architecture (amd64 or arm64, such as an NVIDIA GB10). The in-app updater offers official releases on x64 only. |
+| macOS arm64 | Xcode tools, Homebrew mpv and pkg-config. [Runtime dependencies](../native-deps/README.md) | The [packaging action](../../.github/actions/build-desktop-packages/action.yml) creates an app bundle, embeds its dylibs, signs it and builds a DMG. |
 
 ~~~sh
 cargo run --locked -p openplayer-desktop -- "/path/to/video.mp4"
@@ -58,7 +78,7 @@ cargo test --locked --workspace
 
 ## GitHub releases
 
-Pushing a stable `v2.x.y` or `v3.x.y` tag builds five full packages and a lightweight Windows update, then stages a draft. The repository enables `OPENPLAYER_AUTO_PUBLISH`, so the draft publishes automatically once the four installation and upgrade jobs and the matching repository CI pass. For a single release, run the Release workflow on `main` with the matching tag and select `auto_publish`. The workflow compares uploaded files to the validated artifacts. The version in Cargo and the corresponding release notes must match the tag. [Release workflow](../../.github/workflows/release.yml)
+Pushing a stable `v4.x.y` tag builds four full packages and a lightweight Windows update, then stages a draft. The repository enables `OPENPLAYER_AUTO_PUBLISH`, so the draft publishes automatically once the three installation and upgrade jobs and the matching repository CI pass. For a single release, run the Release workflow on `main` with the matching tag and select `auto_publish`. The workflow compares uploaded files to the validated artifacts. The version in Cargo and the corresponding release notes must match the tag. [Release workflow](../../.github/workflows/release.yml)
 
 GitHub Latest tracks the highest stable version. Maintenance releases for older versions keep their direct downloads. Regular in-app updates stay within the installed major version. OpenPlayer 2.5.1 offers a separate, optional upgrade to 3.x.
 

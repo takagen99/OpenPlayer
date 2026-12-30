@@ -28,10 +28,8 @@ jobs:
             platform: windows-x64
           - runner: ubuntu-24.04
             platform: linux-x64
-          - runner: macos-15
+          - runner: macos-26
             platform: macos-arm64
-          - runner: macos-15-intel
-            platform: macos-x64
     env:
       PACKAGE_TAG: ${{ inputs.tag }}
       ZED_ALLOW_EMULATED_GPU: "1"
@@ -103,6 +101,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          bash apps/desktop/scripts/ci-linux-sandbox.sh
           sudo apt-get install -y dbus-x11 ffmpeg openbox pkexec polkitd weston wmctrl xauth xdotool xvfb
           sudo systemctl start polkit.service
           cat > "$RUNNER_TEMP/openplayer-alsa.conf" <<'EOF'
@@ -115,20 +114,12 @@ jobs:
             echo "OPENPLAYER_SMOKE_APPIMAGE_EXTRACT=1" >> "$GITHUB_ENV"
           fi
 
-      - name: Install macOS media fixture tools
+      - name: Verify macOS ARM64 media fixture tools
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
         run: |
-          if [[ "$RUNNER_ARCH" == X64 ]]; then
-            # Use the matching build for fixtures only. The DMG ships libraries.
-            echo "$OPENPLAYER_MPV_DIR/bin" >> "$GITHUB_PATH"
-            "$OPENPLAYER_MPV_DIR/bin/ffmpeg" -version
-          else
-            ffmpeg -version
-          fi
+          test "$RUNNER_ARCH" = ARM64
+          ffmpeg -version
 
       - name: Exercise the exact candidate packages
         id: candidate-smoke

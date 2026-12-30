@@ -15,6 +15,8 @@ use std::{iter::once, ptr};
 #[cfg(windows)]
 use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
 
+#[cfg(target_os = "linux")]
+use super::preferences::HIGH_PRECISION_COLOR;
 use super::{
     Controller,
     preferences::{
@@ -175,6 +177,8 @@ impl Controller {
             .cloned()
             .unwrap_or_else(|| "system".into());
         self.ui.incognito = stored.get(INCOGNITO).is_some_and(|value| value == "true");
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.media_access.restore(&stored);
         self.ui.mouse = MouseBindings::load(stored.get(MOUSE));
         self.ui.hide_delay =
             hide_delay(stored.get(HIDE_DELAY).and_then(|s| s.parse().ok())).unwrap_or(3);
@@ -184,6 +188,12 @@ impl Controller {
         self.ui.timeline_preview = stored
             .get(TIMELINE_PREVIEW)
             .is_none_or(|value| value != "false");
+        #[cfg(target_os = "linux")]
+        {
+            self.ui.high_precision_color = stored
+                .get(HIGH_PRECISION_COLOR)
+                .is_some_and(|value| value == "true");
+        }
         self.ui.accent_override = stored.get(ACCENT).and_then(|value| valid_accent(value));
         self.ui.shortcut_bindings = self
             .preferences
@@ -820,6 +830,20 @@ impl Controller {
                 self.set_accent(None)?;
                 self.reset_opacity(true);
                 self.reset_opacity(false);
+            }
+            #[cfg(target_os = "linux")]
+            HIGH_PRECISION_COLOR => {
+                if let Some(enabled) = value.as_bool()
+                    && self.ui.high_precision_color != enabled
+                {
+                    if let Some(mpv) = &self.mpv {
+                        mpv.set_property("sws-fast", !enabled)?;
+                    }
+                    self.ui.high_precision_color = enabled;
+                    self.preferences
+                        .set(HIGH_PRECISION_COLOR, enabled.then(|| "true".into()));
+                    self.schedule_settings();
+                }
             }
             "incognito" | "quietKeyboard" | "timelinePreview" => {
                 if let Some(enabled) = value.as_bool() {

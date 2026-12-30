@@ -39,6 +39,7 @@
 | Fonction | Utilisation |
 | --- | --- |
 | **Lecture native** | Regardez vos vidéos avec libmpv dans une interface native en Rust et GPUI Fast. Prévisualisez les scènes sur la barre de lecture ou avancez image par image. |
+| **Lecture en bac à sable** | Depuis la version 4.0, sous Windows, macOS et Linux, des processus aux droits limités assurent par défaut l’aperçu et la lecture des fichiers locaux. |
 | **Qualité d’image** | Profitez du HDR sous Windows. Avec un GPU compatible, générez des images intermédiaires via LSFG4 ou XeFG et améliorez le rendu avec DLSS NR. |
 | **Médiathèque** | Installez l’extension de médiathèque pour parcourir vos dossiers locaux, Jellyfin, OpenList et WebDAV. Reprenez un épisode là où vous l’avez laissé. |
 | **Extensions** | Ajoutez l’IPTV, l’enregistrement et l’export de clips, ou créez vos propres outils en Rust et WebAssembly. |
@@ -56,6 +57,14 @@
 
 </details>
 
+## Pourquoi isoler aussi les miniatures ?
+
+Ouvrir un dossier peut suffire pour que le décodeur lise une vidéo afin de créer une miniature. OpenPlayer lui transmet le fichier en lecture seule et limite ses accès en cas de défaillance. La lecture peut commencer sans analyse intégrale du fichier. Le bac à sable ne garantit pas l’innocuité des fichiers. Les flux réseau et les extensions elles-mêmes restent hors de son périmètre.
+
+Windows partage les textures D3D11. macOS et Linux séparent le rendu des commandes de lecture pour réduire les délais. Sur notre appareil sous Bazzite, la charge CPU a baissé d’environ 49 % par rapport à la version 3.10.5 pour la même vidéo 1080p30. Les résultats dépendent du matériel et des pilotes.
+
+[Portée de la protection, mesures et mise à niveau](../releases/v4.0.0.md)
+
 ## Téléchargement
 
 <p align="center">
@@ -66,8 +75,10 @@
 Dans la rubrique **Assets** de la page de la version, choisissez le fichier d’installation selon la fin de son nom.
 
 - **Windows x64** · `x64-setup.exe`
-- **macOS** · Apple Silicon `arm64.dmg` · Intel `x64.dmg`
+- **macOS** · Apple Silicon `arm64.dmg`
 - **Linux x64** · `amd64.deb` · `amd64.AppImage`
+
+Pour passer de la version 3.x à la version 4.0, utilisez le programme d’installation complet. Linux exige bubblewrap 0.8 ou ultérieur, y compris pour l’AppImage.
 
 Les images disque pour macOS utilisent une signature ad hoc et ne sont pas notariées par Apple.
 
@@ -105,11 +116,9 @@ cargo run --locked -p openplayer-desktop -- "/path/to/video.mp4"
 
 ## Contributeurs
 
-<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer" alt="Contributeurs"></a>
+<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer&amp;columns=12" alt="Contributeurs"></a>
 
 [Tous les contributeurs](https://github.com/AreChen/OpenPlayer/graphs/contributors) · [Participer à la traduction](../../CONTRIBUTING.md) · [contrib.rocks](https://contrib.rocks/)
-
-Merci à [TuXEKRO](https://github.com/TuXEKRO) pour la première contribution externe, la PR [#9](https://github.com/AreChen/OpenPlayer/pull/9), qui apporte la traduction en espagnol et le sélecteur de langue.
 
 <a name="stars"></a>
 

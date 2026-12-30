@@ -305,6 +305,7 @@
     "getVc": "Obtener el entorno de ejecución de Microsoft"
   },
   "common": {
+    "confirm": "Confirmar",
     "appName": "OpenPlayer",
     "loading": "Cargando",
     "reset": "Restablecer",
@@ -855,6 +856,29 @@
         "de-DE": "Deutsch"
       }
     },
+    "access": {
+      "group": "Seguridad multimedia",
+      "mode": "Permisos de medios locales",
+      "modeDescription": "El entorno aislado limita el acceso a los archivos y a la red al decodificar, previsualizar, exportar y mejorar la imagen. El acceso completo usa los permisos de tu cuenta. Reinicia OpenPlayer para aplicar los cambios.",
+      "linuxDescription": "Por defecto, bubblewrap aísla la reproducción local, incluidos los vídeos locales de los plugins, la generación de miniaturas y la lectura de información multimedia. La reproducción en red, las exportaciones y las herramientas externas quedan fuera. Los cambios se aplican al reiniciar.",
+      "linuxFullBody": "Al confirmar, OpenPlayer se reiniciará automáticamente. Las tareas en curso pueden retrasar el reinicio. Después, los procesos de medios locales podrán leer y escribir archivos y acceder a la red con los permisos de tu cuenta. Un archivo malicioso podría filtrar o borrar tus datos. Permite el acceso completo solo si confías en el origen.",
+      "linuxSandboxBody": "Por defecto, OpenPlayer usa un entorno aislado para reproducir medios locales, incluso en plugins, generar miniaturas y leer información multimedia. La reproducción en red, las exportaciones y las herramientas externas quedan fuera. El aislamiento no garantiza que un archivo sea seguro. Puedes cambiarlo en Ajustes › Reproducción.",
+      "sandbox": "Entorno aislado (recomendado)",
+      "full": "Acceso completo",
+      "sandboxTitle": "Entorno aislado activo",
+      "sandboxBody": "Por defecto, los medios locales se procesan con permisos restringidos. Algunos plugins y herramientas externas pueden tener limitaciones. El aislamiento no garantiza que un archivo sea seguro. Puedes cambiarlo en Ajustes › Reproducción.",
+      "fullTitle": "¿Permitir el acceso completo?",
+      "fullBody": "Al reiniciar, los procesos de medios locales y los plugins de mejora de imagen autorizados podrán leer y escribir archivos y acceder a la red con los permisos de tu cuenta. Los medios o plugins maliciosos podrían filtrar o borrar tus datos. Permítelo solo si confías en el origen. Al confirmar, OpenPlayer se reiniciará automáticamente. Si hay tareas en curso, el reinicio puede demorarse.",
+      "allow": "Permitir y reiniciar",
+      "cancel": "Cancelar",
+      "ack": "Entendido",
+      "sandboxActive": "El entorno aislado sigue activo. OpenPlayer se reiniciará al terminar la tarea actual.",
+      "fullActive": "Acceso completo activo. Al reiniciar se restaurará el entorno aislado.",
+      "fullWarning": "Acceso completo activo. Usa solo medios y plugins de confianza.",
+      "blocked": "No se pudo activar el acceso completo. Se usa el entorno aislado. Inicia OpenPlayer como usuario estándar.",
+      "restartFailed": "Se guardaron los permisos. El reinicio automático falló. Reinicia OpenPlayer manualmente.",
+      "saveFailed": "No se pudieron guardar los permisos. Vuelve a intentarlo."
+    },
     "playback": {
       "title": "Reproducción",
       "subtitle": "Historial y experiencia de control",
@@ -863,6 +887,8 @@
       "incognitoDescription": "El historial existente se conserva. No se guardarán nuevos medios, emisiones ni posiciones aunque desactives el modo privado.",
       "timelinePreview": "Vistas previas de la línea de tiempo",
       "timelinePreviewDescription": "Pasa el cursor sobre la barra de progreso para previsualizar un fotograma y muévete sobre ella para ver los fotogramas cercanos. Solo disponible en vídeos locales.",
+      "highPrecisionColor": "Conversión de color de alta precisión",
+      "highPrecisionColorDescription": "Mejora la precisión del muestreo de crominancia y del redondeo en el vídeo principal. Aumenta el uso de CPU. Se aplica a partir del siguiente fotograma.",
       "controlsIdle": "Ocultar los controles después de",
       "alwaysShow": "Mostrar siempre",
       "seconds": "s",
@@ -972,6 +998,12 @@
     }
   },
   "media": {
+    "unplayable": "No se puede reproducir el archivo. Puede estar vacío, dañado o tener un formato no compatible.",
+    "openFailed": "No se puede abrir el contenido. Comprueba la ruta del archivo o la URL y los permisos de acceso.",
+    "previewUnavailable": "No se pudo iniciar el proceso aislado de vista previa.",
+    "workerUnavailable": "No se pudo iniciar la reproducción aislada. No se abrió el archivo.",
+    "linuxWorkerUnavailable": "No se pudo iniciar el entorno aislado. No se abrió el archivo. Comprueba que bubblewrap esté instalado y que los espacios de nombres de usuario estén disponibles.",
+    "workerStopped": "El proceso de reproducción se detuvo. Vuelve a abrir el archivo.",
     "speed": "Velocidad de reproducción",
     "loopMode": "Modo de repetición",
     "videoLayout": "Diseño de vídeo",
