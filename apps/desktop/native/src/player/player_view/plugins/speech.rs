@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
-use libmpv2::{Mpv, events::Event};
+use libmpv2::events::Event;
+use openplayer_backend_mpv::Mpv;
 use std::{
     path::Path,
     sync::{
@@ -17,6 +18,8 @@ mod pipe;
 
 pub(super) enum Input {
     File(String),
+    #[cfg(any(windows, target_os = "macos"))]
+    Granted(String),
     Relay(super::views::library::AudioRelay),
 }
 
@@ -98,6 +101,8 @@ impl Drop for Decoder {
 struct Reader {
     #[cfg(windows)]
     stream: Option<pipe::Stream>,
+    #[cfg(any(windows, target_os = "macos"))]
+    local: Option<crate::player::isolation::export::Audio>,
 }
 
 impl Reader {
@@ -119,6 +124,17 @@ impl Reader {
         );
         // The service JSON protocol in existing plugins requires hex. Keep PCM
         // binary until this boundary and never pass the source or relay URL.
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Input::File(path) = input {
+            return crate::player::isolation::export::Audio::read(
+                &mut self.local,
+                Path::new(path),
+                start_ms,
+                end_ms,
+                aid,
+                cancelled,
+            );
+        }
         #[cfg(windows)]
         {
             if self
@@ -134,7 +150,7 @@ impl Reader {
         }
         #[cfg(not(windows))]
         {
-            decode_range(input, start_ms, end_ms, aid, cancelled)
+            decode_range(input, start_ms, end_ms, aid, cancelled).map(hex::encode)
         }
     }
 }
@@ -168,6 +184,8 @@ fn open_mpv(
         // The relay handles authentication and rewrites HLS references.
         // Never forward its URL, HTTP headers or credentials to the worker.
         Input::Relay(relay) => (relay.url(), "protocol_whitelist=[http,tcp,crypto]"),
+        #[cfg(any(windows, target_os = "macos"))]
+        Input::Granted(url) => (url.as_str(), "protocol_whitelist=file"),
     };
 
     let mpv = Mpv::with_initializer(|init| {
@@ -196,6 +214,13 @@ fn open_mpv(
         ] {
             init.set_option(key, value)?;
         }
+        #[cfg(target_os = "macos")]
+        if matches!(input, Input::Relay(_)) {
+            // After a precise seek into short relay audio, libmpv 0.41 can
+            // leave both the demux thread and encoder waiting for packets.
+            // Let this bounded extraction pull packets on demand instead.
+            init.set_option("demuxer-thread", "no")?;
+        }
         if matches!(input, Input::Relay(_)) || end_ms.is_none() {
             // Short look-ahead windows must not fill a second video cache.
             init.set_option("cache", "no")?;
@@ -219,10 +244,59 @@ fn open_mpv(
         }
         Ok(())
     })?;
+    #[cfg(any(windows, target_os = "macos"))]
+    if matches!(input, Input::Granted(_)) {
+        crate::player::isolation::input::register(&mpv)?;
+    }
     mpv.command("loadfile", &[source])?;
     Ok(mpv)
 }
 
+#[cfg(windows)]
+pub(in crate::player) fn serve_audio(
+    io: &mut openplayer_isolation::Pipe,
+    url: String,
+    start: u64,
+    aid: i64,
+) -> Result<()> {
+    use std::io::Write;
+    let mut stream = pipe::Stream::open(&Input::Granted(url), start, aid)?;
+    io.send(&())?;
+    let stopped = AtomicBool::new(false);
+    while let Ok(end) = io.recv::<u64>() {
+        ensure!(
+            (1..=15000).contains(&end.saturating_sub(stream.cursor)),
+            "invalid PCM window"
+        );
+        let data = stream.read_until(end, &stopped)?;
+        io.send(&data.len())?;
+        io.output.write_all(data)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::player) fn serve_audio(
+    io: &mut openplayer_isolation::Pipe,
+    url: String,
+    mut start: u64,
+    aid: i64,
+) -> Result<()> {
+    use std::io::Write;
+    let input = Input::Granted(url);
+    io.send(&())?;
+    while let Ok(end) = io.recv::<u64>() {
+        ensure!(
+            (1..=15000).contains(&end.saturating_sub(start)),
+            "invalid PCM window"
+        );
+        let pcm = decode_range(&input, start, end, aid, &AtomicBool::new(false))?;
+        io.send(&pcm.len())?;
+        io.output.write_all(&pcm)?;
+        start = end;
+    }
+    Ok(())
+}
 // On Unix each bounded decode owns a private temporary directory. Drop it on
 // success, cancellation or error before passing only PCM to the service.
 #[cfg(not(windows))]
@@ -232,9 +306,20 @@ fn decode_range(
     end_ms: u64,
     aid: i64,
     cancelled: &AtomicBool,
-) -> Result<String> {
-    let dir = tempfile::tempdir()?;
-    let file = dir.path().join("audio.pcm");
+) -> Result<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    let dir = matches!(input, Input::Relay(_))
+        .then(tempfile::tempdir)
+        .transpose()?;
+    #[cfg(not(target_os = "macos"))]
+    let dir = Some(tempfile::tempdir()?);
+    let file = match &dir {
+        Some(dir) => dir.path().join("audio.pcm"),
+        None => std::path::PathBuf::from(
+            std::env::var_os("OPENPLAYER_WORKSPACE").context("missing worker workspace")?,
+        )
+        .join("audio.pcm"),
+    };
     let mpv = open_mpv(
         input,
         start_ms,
@@ -271,7 +356,7 @@ fn decode_range(
     );
     let mut pcm = std::fs::read(file).context("Read decoded audio")?;
     pcm.truncate(bytes as usize);
-    Ok(hex::encode(pcm))
+    Ok(pcm)
 }
 
 #[cfg(test)]
@@ -302,7 +387,7 @@ fn pcm_audio_range() {
     );
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;
     use std::time::Instant;

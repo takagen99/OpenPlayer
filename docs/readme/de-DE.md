@@ -39,6 +39,7 @@
 | Funktion | Anwendung |
 | --- | --- |
 | **Native Wiedergabe** | Spiele Videos mit libmpv in einer nativen Oberfläche aus Rust und GPUI Fast ab. Nutze die Vorschau auf der Zeitleiste oder gehe Bild für Bild weiter. |
+| **Wiedergabe in der Sandbox** | Ab 4.0 laufen lokale Vorschau und Wiedergabe unter Windows, macOS und Linux standardmäßig in Prozessen mit eingeschränkten Rechten. |
 | **Bildqualität** | Unter Windows steht die HDR-Ausgabe zur Verfügung. Mit passender Hardware erzeugen LSFG4 oder XeFG Zwischenbilder und DLSS NR verbessert die Bildqualität. |
 | **Mediathek** | Durchsuche mit dem Mediathek-Plugin lokale Ordner, Jellyfin, OpenList und WebDAV. Setze Folgen dort fort, wo du aufgehört hast. |
 | **Erweiterungen** | Ergänze IPTV, Aufnahme und Clip-Export oder entwickle eigene Werkzeuge mit Rust und WebAssembly. |
@@ -56,6 +57,14 @@
 
 </details>
 
+## Warum auch Vorschaubilder isolieren?
+
+Schon beim Öffnen eines Ordners kann ein Decoder Videos für die Vorschau einlesen. OpenPlayer gibt dem eingeschränkten Prozess nur Lesezugriff auf die jeweilige Datei. So bleibt der Zugriff bei einem Decoderfehler begrenzt und die Wiedergabe kann ohne vollständigen Scan beginnen. Die Sandbox garantiert keine sicheren Dateien. Netzwerkstreams und die Plugins selbst sind ausgenommen.
+
+Windows nutzt gemeinsam verwendete D3D11-Texturen. macOS und Linux trennen die Bildausgabe von der Wiedergabesteuerung, um Wartezeiten zu verkürzen. Auf unserem Bazzite-Testgerät sank die CPU-Last beim gleichen 1080p30-Video gegenüber 3.10.5 um etwa 49 %. Die Ergebnisse hängen von Hardware und Treiber ab.
+
+[Schutzumfang, Messwerte und Upgrade](../releases/v4.0.0.md)
+
 ## Download
 
 <p align="center">
@@ -66,8 +75,10 @@
 Wähle auf der Release-Seite unter **Assets** das Installationspaket anhand der Endung des Dateinamens aus.
 
 - **Windows x64** · `x64-setup.exe`
-- **macOS** · Apple Silicon `arm64.dmg` · Intel `x64.dmg`
+- **macOS** · Apple Silicon `arm64.dmg`
 - **Linux x64** · `amd64.deb` · `amd64.AppImage`
+
+Für den Wechsel von 3.x das vollständige Installationspaket verwenden. Linux benötigt auch für das AppImage bubblewrap ab Version 0.8.
 
 Die macOS-Disk-Images sind ad hoc signiert und wurden von Apple nicht notarisiert.
 
@@ -105,11 +116,9 @@ cargo run --locked -p openplayer-desktop -- "/path/to/video.mp4"
 
 ## Mitwirkende
 
-<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer" alt="Mitwirkende"></a>
+<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer&amp;columns=12" alt="Mitwirkende"></a>
 
 [Alle Mitwirkenden](https://github.com/AreChen/OpenPlayer/graphs/contributors) · [Bei der Übersetzung helfen](../../CONTRIBUTING.md) · [contrib.rocks](https://contrib.rocks/)
-
-Vielen Dank an [TuXEKRO](https://github.com/TuXEKRO) für den ersten externen Beitrag. Mit PR [#9](https://github.com/AreChen/OpenPlayer/pull/9) kamen die spanische Übersetzung und die Sprachauswahl hinzu.
 
 <a name="stars"></a>
 

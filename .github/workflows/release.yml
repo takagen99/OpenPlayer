@@ -5,12 +5,13 @@ on:
     tags:
       - "v2.*"
       - "v3.*"
+      - "v4.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Stable 2.x or 3.x tag (for example v3.0.0)"
+        description: "Stable 2.x, 3.x or 4.x tag (for example v4.0.0)"
         required: true
-        default: "v3.0.0"
+        default: "v4.0.0"
         type: string
       stage_release:
         description: "Stage a GitHub draft from this exact source commit"
@@ -58,8 +59,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           STAGE_RELEASE: ${{ github.event_name == 'push' || inputs.stage_release || inputs.auto_publish }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[23]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Expected a stable 2.x or 3.x tag, got $RELEASE_TAG" >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v[234]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a stable 2.x, 3.x or 4.x tag, got $RELEASE_TAG" >&2
             exit 1
           fi
           commit="$(git rev-parse HEAD)"
@@ -116,9 +117,7 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-24.04
           - platform: macos-arm64
-            runner: macos-15
-          - platform: macos-x64
-            runner: macos-15-intel
+            runner: macos-26
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -219,6 +218,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           NATIVE_VERIFICATION: ${{ inputs.native_verification }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           test "$GITHUB_REF" == refs/heads/main
           [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]]
@@ -231,10 +231,14 @@ jobs:
           commit="$(jq -er 'select(.conclusion == "success" and .path == ".github/workflows/release.yml") | .head_sha' <<< "$candidate")"
           git merge-base --is-ancestor "$commit" refs/remotes/origin/main
           run_attempt="$(jq -er '.run_attempt' <<< "$candidate")"
-          gh api "$candidate_api/attempts/$run_attempt/jobs?per_page=100" | jq -e '
+          # Earlier candidate runs also required a separate Intel Mac validation.
+          gh api "$candidate_api/attempts/$run_attempt/jobs?per_page=100" | jq -e --arg tag "$RELEASE_TAG" '
+            (["linux-x64", "macos-arm64", "windows-x64"] +
+             (if $tag | test("^v[23]\\.") then ["macos-x64"] else [] end)) as $expected |
             [.jobs[] | select(.name == "Verify and upload all draft assets") | .conclusion] == ["success"] and
-            ([.jobs[] | select(.name | startswith("Native installation and upgrade validation /")) | .conclusion]
-              | length == 4 and all(. == "success"))'
+            ([.jobs[] | select(.name | startswith("Native installation and upgrade validation /"))]
+              | all(.conclusion == "success") and
+                (map(.name) | sort) == ($expected | map("Native installation and upgrade validation / Installed packages and upgrade (\(.))") | sort))'
           echo "RELEASE_COMMIT=$commit" >> "$GITHUB_ENV"
           printf 'Native acceptance for commit `%s`, run `%s`\n\n%s\n' \
             "$commit" "$CANDIDATE_RUN_ID" "$NATIVE_VERIFICATION" >> "$GITHUB_STEP_SUMMARY"

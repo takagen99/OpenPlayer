@@ -153,6 +153,14 @@ fn matches_each_package_and_architecture_by_exact_name() {
             format!("OpenPlayer_2.0.1_{suffix}")
         );
     }
+    assert!(Target::MacDmg.asset_name("3.10.5", "x86_64").is_some());
+    for version in ["4.0.0", "4.1.0", "5.0.0"] {
+        assert!(Target::MacDmg.asset_name(version, "x86_64").is_none());
+        assert_eq!(
+            Target::MacDmg.asset_name(version, "aarch64").unwrap(),
+            format!("OpenPlayer_{version}_arm64.dmg")
+        );
+    }
     assert!(Target::WindowsNsis.asset_name("2.0.1", "aarch64").is_none());
     assert!(Target::LinuxDeb.asset_name("2.0.1", "aarch64").is_none());
 }
@@ -415,18 +423,56 @@ fn opt_in_upgrade_uses_the_verified_package_path() {
 }
 
 #[test]
-fn stable_three_receives_verified_patch_updates() {
-    let (source, server) = serve_version(
-        "3.0.1",
-        "OpenPlayer_3.0.1_amd64.AppImage",
-        INSTALLER,
-        INSTALLER.len(),
-    );
-    let offers = offers_from([3, 0, 0], Target::LinuxAppImage, "x86_64", source).unwrap();
-    assert!(offers.upgrade.is_none());
-    let cache = tempfile::tempdir().unwrap();
-    let downloaded = download(&offers.regular.unwrap(), cache.path()).unwrap();
-    server.join().unwrap();
-    downloaded.verify(downloaded.path()).unwrap();
-    downloaded.remove().unwrap();
+fn stable_players_receive_verified_patch_updates() {
+    for (version, target, arch, name) in [
+        (
+            "3.0.1",
+            Target::LinuxAppImage,
+            "x86_64",
+            "OpenPlayer_3.0.1_amd64.AppImage",
+        ),
+        (
+            "3.10.6",
+            Target::MacDmg,
+            "x86_64",
+            "OpenPlayer_3.10.6_x64.dmg",
+        ),
+        (
+            "4.0.1",
+            Target::MacDmg,
+            "aarch64",
+            "OpenPlayer_4.0.1_arm64.dmg",
+        ),
+        (
+            "4.0.1",
+            Target::WindowsNsis,
+            "x86_64",
+            "OpenPlayer_4.0.1_x64-setup.exe",
+        ),
+        (
+            "4.0.1",
+            Target::LinuxDeb,
+            "x86_64",
+            "OpenPlayer_4.0.1_amd64.deb",
+        ),
+        (
+            "4.0.1",
+            Target::LinuxAppImage,
+            "x86_64",
+            "OpenPlayer_4.0.1_amd64.AppImage",
+        ),
+    ] {
+        let (source, server) = serve_version(version, name, INSTALLER, INSTALLER.len());
+        let mut current = stable_version(version).unwrap();
+        current[2] -= 1;
+        let offers = offers_from(current, target, arch, source).unwrap();
+        assert!(offers.upgrade.is_none());
+        let update = offers.regular.expect(name);
+        assert_eq!(update.version, version);
+        let cache = tempfile::tempdir().unwrap();
+        let downloaded = download(&update, cache.path()).unwrap();
+        server.join().unwrap();
+        downloaded.verify(downloaded.path()).unwrap();
+        downloaded.remove().unwrap();
+    }
 }

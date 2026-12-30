@@ -305,6 +305,7 @@
     "getVc": "Obtenir l’environnement Microsoft"
   },
   "common": {
+    "confirm": "Confirmer",
     "appName": "OpenPlayer",
     "loading": "Chargement",
     "reset": "Réinitialiser",
@@ -855,6 +856,29 @@
         "de-DE": "Deutsch"
       }
     },
+    "access": {
+      "group": "Sécurité des médias",
+      "mode": "Autorisations des médias locaux",
+      "modeDescription": "Le bac à sable limite l’accès aux fichiers et au réseau lors du décodage, de l’aperçu, de l’export et de l’amélioration de l’image. L’accès complet utilise les droits de votre compte. Redémarrez OpenPlayer pour appliquer les changements.",
+      "linuxDescription": "Par défaut, bubblewrap isole la lecture locale, y compris dans les extensions, la création de vignettes et la lecture des informations sur les médias. La lecture en réseau, les exports et les outils externes restent hors du bac à sable. Les changements s’appliquent au redémarrage.",
+      "linuxFullBody": "Après confirmation, OpenPlayer redémarrera automatiquement. Les tâches en cours peuvent retarder le redémarrage. Les processus de traitement des médias locaux pourront alors lire et écrire des fichiers et accéder au réseau avec les droits de votre compte. Un fichier malveillant pourrait divulguer ou effacer vos données. Réservez l’accès complet aux sources fiables.",
+      "linuxSandboxBody": "Par défaut, OpenPlayer utilise un bac à sable pour lire les médias locaux, y compris dans les extensions, créer les vignettes et lire les informations sur les médias. La lecture en réseau, les exports et les outils externes restent en dehors. Le bac à sable ne garantit pas qu’un fichier est sûr. Voir Paramètres › Lecture.",
+      "sandbox": "Bac à sable (recommandé)",
+      "full": "Accès complet",
+      "sandboxTitle": "Bac à sable activé",
+      "sandboxBody": "Par défaut, des processus restreints traitent les médias locaux. Certaines extensions et certains outils externes peuvent être limités. Le bac à sable ne garantit pas qu’un fichier est sûr. Ce réglage se trouve dans Paramètres › Lecture.",
+      "fullTitle": "Autoriser l’accès complet ?",
+      "fullBody": "Après le redémarrage, les processus de traitement des médias locaux et les extensions d’amélioration de l’image autorisées pourront lire et écrire des fichiers et accéder au réseau avec les droits de votre compte. Des médias ou extensions malveillants pourraient divulguer ou effacer vos données. Réservez cet accès aux sources fiables. Après confirmation, OpenPlayer redémarrera automatiquement. Des tâches en cours peuvent retarder le redémarrage.",
+      "allow": "Autoriser et redémarrer",
+      "cancel": "Annuler",
+      "ack": "Compris",
+      "sandboxActive": "Le bac à sable reste actif. OpenPlayer redémarrera automatiquement à la fin de la tâche en cours.",
+      "fullActive": "Accès complet actif. Le bac à sable sera réactivé au redémarrage.",
+      "fullWarning": "Accès complet activé. Utilisez uniquement des médias et des extensions de confiance.",
+      "blocked": "Accès complet indisponible. Le bac à sable est actif. Lancez OpenPlayer avec un compte standard.",
+      "restartFailed": "Autorisations enregistrées. Le redémarrage automatique a échoué. Veuillez relancer OpenPlayer manuellement.",
+      "saveFailed": "Impossible d’enregistrer les autorisations. Réessayez."
+    },
     "playback": {
       "title": "Lecture",
       "subtitle": "Historique et commandes de lecture",
@@ -863,6 +887,8 @@
       "incognitoDescription": "L’historique existant reste visible. Les nouveaux médias, flux et positions de reprise ne seront pas enregistrés, même après la sortie du mode privé.",
       "timelinePreview": "Aperçus de la chronologie",
       "timelinePreviewDescription": "Survolez la barre de progression pour prévisualiser une image, puis placez le pointeur sur l’aperçu pour voir les images voisines. Disponible pour les vidéos locales.",
+      "highPrecisionColor": "Conversion des couleurs haute précision",
+      "highPrecisionColorDescription": "Améliore la précision de l’échantillonnage de la chrominance et des arrondis dans la vidéo principale, mais sollicite davantage le processeur. Prend effet dès l’image suivante.",
       "controlsIdle": "Masquer les commandes après",
       "alwaysShow": "Toujours afficher",
       "seconds": "s",
@@ -972,6 +998,12 @@
     }
   },
   "media": {
+    "unplayable": "Lecture impossible. Le fichier est peut-être vide, endommagé ou dans un format non pris en charge.",
+    "openFailed": "Impossible d’ouvrir le média. Vérifiez le chemin du fichier ou l’URL ainsi que les droits d’accès.",
+    "previewUnavailable": "Impossible de démarrer le processus isolé d’aperçu.",
+    "workerUnavailable": "Impossible de démarrer la lecture isolée. Le fichier n’a pas été ouvert.",
+    "linuxWorkerUnavailable": "Impossible de démarrer le bac à sable. Le fichier n’a pas été ouvert. Vérifiez que bubblewrap est installé et que les espaces de noms utilisateur sont disponibles.",
+    "workerStopped": "Le processus de lecture s’est arrêté. Rouvrez le fichier pour réessayer.",
     "speed": "Vitesse de lecture",
     "loopMode": "Mode de répétition",
     "videoLayout": "Affichage vidéo",

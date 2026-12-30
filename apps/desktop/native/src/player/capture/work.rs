@@ -14,6 +14,12 @@ const PREFIX: &str = ".openplayer-work-";
 const MAGIC: &[u8] = b"OpenPlayer pending capture 1\n";
 
 pub(super) struct WorkingFile {
+    #[cfg(windows)]
+    access: openplayer_isolation::OutputFile,
+    #[cfg(unix)]
+    destination: File,
+    #[cfg(unix)]
+    staging: Option<super::linux_output::Staging>,
     path: TempPath,
     target: PathBuf,
     _lease: NamedTempFile,
@@ -36,7 +42,49 @@ impl AsRef<OsStr> for WorkingFile {
     }
 }
 impl WorkingFile {
+    /// Prepare the name visible to the active mpv instance. The host's
+    /// validation and publication paths always stay in the target directory.
+    pub(super) fn playback_path(&mut self, _mpv: &openplayer_backend_mpv::Mpv) -> Result<&str> {
+        #[cfg(windows)]
+        if _mpv.isolated() {
+            self.access.allow(openplayer_isolation::Role::Playback)?;
+        }
+        #[cfg(unix)]
+        if let Some(worker) = _mpv.worker()
+            && let Some(dir) = worker.process.output_directory()
+        {
+            let extension = self
+                .path
+                .extension()
+                .and_then(OsStr::to_str)
+                .context("Missing output extension")?;
+            let staging = self
+                .staging
+                .insert(super::linux_output::Staging::new(dir, extension)?);
+            return Ok(staging.path());
+        }
+        super::file_path(self)
+    }
+
+    /// Run on the capture or recording writer thread, never during stop().
+    pub(super) fn collect_playback(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(staging) = &mut self.staging {
+            staging.copy_to(&mut self.destination)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn allow_export(&self) -> Result<()> {
+        self.access.allow(openplayer_isolation::Role::Export)
+    }
     pub(super) fn keep(self) -> Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            self.access.revoke()?;
+            drop(self.access);
+        }
         self.path.persist_noclobber(&self.target)?;
         Ok(self.target)
     }
@@ -58,10 +106,21 @@ pub(super) fn reserve_file(directory: &Path, prefix: &str, extension: &str) -> R
         .context("Invalid capture name")?;
     let target = directory.join(format!("{prefix}{nonce}.{extension}"));
     // Create exclusively. Never turn an existing file into a cleanup candidate.
+    #[cfg(unix)]
+    let destination = File::create_new(&payload)?;
+    #[cfg(not(any(windows, unix)))]
     drop(File::create_new(&payload)?);
+    #[cfg(windows)]
+    let access = openplayer_isolation::OutputFile::reserve(&payload)?;
     let path = TempPath::try_from_path(payload)?;
     lease.write_all(MAGIC)?;
     Ok(WorkingFile {
+        #[cfg(windows)]
+        access,
+        #[cfg(unix)]
+        destination,
+        #[cfg(unix)]
+        staging: None,
         path,
         target,
         _lease: lease,
@@ -127,7 +186,12 @@ fn export_cleanup_only_reaps_abandoned_work() -> Result<()> {
     let active = reserve_file(dir.path(), "OpenPlayer-export-", "mp4")?;
     let stale = reserve_file(dir.path(), "OpenPlayer-stream-", "mkv")?;
     let path = stale.path.keep()?;
-    drop(stale._lease.keep()?);
+    let (lease, _) = stale._lease.keep()?;
+    // A concurrent fork can briefly retain the open file description until
+    // exec. Make the abandoned fixture unlocked before invoking cleanup.
+    #[cfg(target_os = "macos")]
+    lease.unlock()?;
+    drop(lease);
     let unknown = dir.path().join(".openplayer-work-123456789012.mp4.lock");
     fs::write(&unknown, b"user")?;
     cleanup(dir.path());

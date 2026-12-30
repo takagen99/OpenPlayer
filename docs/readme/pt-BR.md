@@ -39,6 +39,7 @@
 | Recurso | Como usar |
 | --- | --- |
 | **Reprodução nativa** | Reproduza vídeos com libmpv em uma interface nativa feita em Rust e GPUI Fast. Veja prévias na barra de progresso ou avance quadro a quadro. |
+| **Reprodução isolada** | A partir da versão 4.0, Windows, macOS e Linux usam por padrão processos com permissões restritas para prévias e reprodução local. |
 | **Qualidade da imagem** | Use a saída HDR no Windows. Com hardware compatível, gere quadros com LSFG4 ou XeFG e aprimore a imagem com DLSS NR. |
 | **Biblioteca** | Instale o plugin de biblioteca para explorar pastas locais, Jellyfin, OpenList e WebDAV. Continue um episódio de onde parou. |
 | **Extensões** | Adicione IPTV, gravação ou exportação de clipes. Crie suas próprias ferramentas em Rust e WebAssembly. |
@@ -56,6 +57,14 @@
 
 </details>
 
+## Por que isolar até as miniaturas?
+
+Só de abrir uma pasta, o decodificador já pode ler um vídeo para criar uma miniatura. O OpenPlayer entrega o arquivo em modo somente leitura e limita o acesso do processo em caso de falha. A reprodução pode começar sem verificar o arquivo inteiro. O isolamento não garante que o arquivo seja seguro. Transmissões de rede e os próprios plugins ficam fora dessa proteção.
+
+O Windows compartilha texturas D3D11. O macOS e o Linux separam a renderização dos controles de reprodução para reduzir a espera. No nosso dispositivo com Bazzite, o uso da CPU caiu cerca de 49% em relação à versão 3.10.5 ao reproduzir o mesmo vídeo em 1080p30. O resultado varia conforme o hardware e os drivers.
+
+[Proteção, testes de desempenho e atualização](../releases/v4.0.0.md)
+
 ## Baixar
 
 <p align="center">
@@ -66,8 +75,10 @@
 Na seção **Assets** da página da versão, escolha o instalador pelo final do nome do arquivo.
 
 - **Windows x64** · `x64-setup.exe`
-- **macOS** · Apple Silicon `arm64.dmg` · Intel `x64.dmg`
+- **macOS** · Apple Silicon `arm64.dmg`
 - **Linux x64** · `amd64.deb` · `amd64.AppImage`
+
+Para atualizar da versão 3.x, use o instalador completo. O Linux exige bubblewrap 0.8 ou superior, inclusive para o AppImage.
 
 As imagens de disco para macOS usam assinatura ad hoc e não foram autenticadas pela Apple.
 
@@ -105,11 +116,9 @@ cargo run --locked -p openplayer-desktop -- "/path/to/video.mp4"
 
 ## Colaboradores
 
-<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer" alt="Colaboradores"></a>
+<a href="https://github.com/AreChen/OpenPlayer/graphs/contributors"><img src="https://contrib.rocks/image?repo=AreChen/OpenPlayer&amp;columns=12" alt="Colaboradores"></a>
 
 [Todos os colaboradores](https://github.com/AreChen/OpenPlayer/graphs/contributors) · [Ajude a traduzir](../../CONTRIBUTING.md) · [contrib.rocks](https://contrib.rocks/)
-
-Agradecemos a [TuXEKRO](https://github.com/TuXEKRO) pela primeira contribuição externa, o PR [#9](https://github.com/AreChen/OpenPlayer/pull/9), que trouxe a tradução para o espanhol e a seleção de idioma.
 
 <a name="stars"></a>
 
