@@ -439,7 +439,10 @@ impl PlayerView {
                 self.send("closeNetworkStream", Value::Null, cx);
             } else if self.has_playback_control_popup() {
                 self.close_playback_control_popup();
-            } else if !self.close_track_plugin(cx) && window.is_fullscreen() {
+            } else if !self.playlist_ui.close_popup()
+                && !self.close_track_plugin(cx)
+                && window.is_fullscreen()
+            {
                 self.toggle_fullscreen(window, cx);
             }
             self.activity(cx);
@@ -484,8 +487,24 @@ impl PlayerView {
             "togglePlayback" => self.send("togglePlayback", Value::Null, cx),
             "restart" => self.playback(PlaybackCommand::Restart, cx),
             "togglePlaylist" => self.send("togglePlaylist", Value::Null, cx),
-            "seekBackward" => self.playback(PlaybackCommand::SeekBy(-5.), cx),
-            "seekForward" => self.playback(PlaybackCommand::SeekBy(5.), cx),
+            "toggleShuffle" => {
+                self.send("toggleShuffle", Value::Null, cx);
+                self.show_indicator(
+                    if self.ui.shuffle {
+                        "shuffle"
+                    } else {
+                        "listPlay"
+                    },
+                    self.ui.label(if self.ui.shuffle {
+                        "loop.shuffle"
+                    } else {
+                        "loop.sequence"
+                    }),
+                    cx,
+                );
+            }
+            "seekBackward" => self.seek_key(-5., event, cx),
+            "seekForward" => self.seek_key(5., event, cx),
             "frameBackward" => self.playback(PlaybackCommand::FrameBackward, cx),
             "frameForward" => self.playback(PlaybackCommand::FrameForward, cx),
             "volumeDown" => self.change_volume(-VOLUME_STEP, !quiet, cx),
@@ -501,6 +520,59 @@ impl PlayerView {
             "openSettings" => self.send("openSettings", Value::Null, cx),
             _ => {}
         }
+    }
+
+    fn seek_key(&mut self, delta: f64, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if let Err(error) = self.controller.key_seek(delta, Instant::now()) {
+            self.controller.report_error(error);
+            self.after_command(cx);
+            return;
+        }
+        // Only auto-repeat has a meaningful final key-up. A series of taps
+        // has a release between every pair of presses.
+        self.held_seek_key = event.is_held.then(|| event.keystroke.key.clone());
+        self.key_seek_timer = self.controller.key_seek_deadline().map(|deadline| {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |view, cx| {
+                executor
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.controller.key_seek_deadline() == Some(deadline) {
+                        view.settle_key_seek(cx);
+                    }
+                });
+            })
+        });
+        // Show the requested time now. Let the normal sampler read the media
+        // clock instead of waiting for another round trip on each key event.
+        self.apply(self.controller.snapshot(), cx, true);
+        self.sample_until = Instant::now() + super::SETTLE_TIME;
+        self.schedule_samples(cx);
+    }
+
+    pub(super) fn release_seek_key(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.held_seek_key.as_ref() == Some(&event.keystroke.key) {
+            self.held_seek_key = None;
+            self.key_seek_timer = None;
+            if self.controller.key_seek_deadline().is_some() {
+                self.settle_key_seek(cx);
+            }
+        }
+    }
+
+    fn settle_key_seek(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.controller.finish_key_seek() {
+            self.controller.report_error(error);
+        }
+        self.apply(self.controller.snapshot(), cx, true);
+        self.sample_until = Instant::now() + super::SETTLE_TIME;
+        self.schedule_samples(cx);
     }
 
     pub(in crate::player) fn toggle_fullscreen(

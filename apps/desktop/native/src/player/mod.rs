@@ -23,10 +23,13 @@ mod panels;
 mod picture;
 mod player_view;
 mod plugin_open;
+mod queue_sort;
 #[cfg(windows)]
 mod remote_gpu;
 mod search;
 mod settings;
+#[cfg(any(windows, target_os = "linux"))]
+mod shell_thumbnail;
 mod subtitle_style;
 mod theme;
 mod toolbar;
@@ -40,6 +43,8 @@ mod video;
 #[cfg(unix)]
 #[path = "video_unix.rs"]
 mod video;
+#[cfg(windows)]
+mod video_devices;
 mod widgets;
 #[cfg(windows)]
 mod window_corners;
@@ -193,6 +198,27 @@ pub fn run() {
         }
         return;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(action) = shell_thumbnail::linux_command(std::env::args_os().skip(1)) {
+        if let Err(error) = action {
+            eprintln!("Thumbnail: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--openplayer-prime-thumbnails"))
+    {
+        use openplayer_isolation::{AccessMode, Role, Worker, configure_access};
+        if configure_access(AccessMode::Sandbox)
+            .and_then(|_| Worker::start(Role::Preview, false))
+            .is_err()
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = run_player() {
         eprintln!("OpenPlayer startup failed: {error:#}");
         #[cfg(windows)]
@@ -255,8 +281,12 @@ fn run_player() -> Result<()> {
     // first worker. A running player never changes its worker policy in place.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let (controller, resuming) = {
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("controller_begin");
         let mut controller = Controller::new(Vec::new());
         controller.configure_media_access()?;
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("policy_ready");
         if let Some(session) = options.resume {
             controller.resume_after_restart(session)?;
         }
@@ -267,13 +297,22 @@ fn run_player() -> Result<()> {
     let preference = remote_gpu::Preference::for_remote_session();
     let stream = startup_stream(&options.media);
     #[cfg(windows)]
+    let video_adapter = options.adapter.or_else(|| controller.preferred_adapter());
+    #[cfg(not(windows))]
+    let video_adapter = options.adapter;
+    #[cfg(windows)]
     let preparation = (resuming || !options.media.is_empty()).then(|| {
         let file = if resuming || stream.is_some() {
             None
         } else {
             controller.startup_file(&options.media)
         };
-        video::PreparedVideo::start_with_file(options.adapter, stream.is_none(), file)
+        video::PreparedVideo::start_with_file(
+            video_adapter,
+            stream.is_none(),
+            file,
+            controller.preferred_renderer(),
+        )
     });
     #[cfg(unix)]
     let preparation = (resuming || !options.media.is_empty())
@@ -288,6 +327,8 @@ fn run_player() -> Result<()> {
         )
     });
     let platform = gpui_platform::current_platform(false);
+    #[cfg(windows)]
+    openplayer_renderer::Cadence::mark_startup("platform");
     let app = gpui::Application::with_platform(platform.clone()).with_assets(theme::Assets);
     #[cfg(target_os = "macos")]
     let mut opened_files = {
@@ -304,6 +345,8 @@ fn run_player() -> Result<()> {
         rx
     };
     app.run(move |cx: &mut App| {
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("gui_run");
         // A dropdown fits the viewport. Keep it on its existing swap chain.
         gpui_base::set_popups_beyond_window(false, cx);
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -347,6 +390,8 @@ fn run_player() -> Result<()> {
                 window_layout::placement::settle(&launch, window);
                 #[cfg(windows)]
                 window_corners::attach_player(window);
+                #[cfg(windows)]
+                openplayer_renderer::Cadence::mark_startup("window_ready");
                 let main_id = gpui::Window::window_handle(window).window_id();
                 cx.on_window_closed(move |cx, id| {
                     if id == main_id {
@@ -356,7 +401,7 @@ fn run_player() -> Result<()> {
                 .detach();
                 cx.new(|cx| {
                     let mut player = PlayerView::new(
-                        options.adapter,
+                        video_adapter,
                         controller,
                         platform,
                         options.update_smoke,
@@ -367,6 +412,8 @@ fn run_player() -> Result<()> {
                     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     {
                         player.video_preparation = preparation;
+                        #[cfg(windows)]
+                        openplayer_renderer::Cadence::mark_startup("player_ready");
                         #[cfg(windows)]
                         if resuming {
                             player.begin_file_launch(window, cx);
@@ -447,6 +494,8 @@ fn run_player() -> Result<()> {
         .detach();
     });
 
+    #[cfg(windows)]
+    video::finish_render_benchmark();
     match launch_error.borrow_mut().take() {
         Some(error) => Err(error),
         None => Ok(()),

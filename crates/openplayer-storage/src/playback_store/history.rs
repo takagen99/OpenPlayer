@@ -2,8 +2,18 @@ use redb::{ReadableDatabase, ReadableTable};
 
 use super::{helpers::*, *};
 
-impl PlaybackStore {
+impl<D: ReadableDatabase> PlaybackStore<D> {
     pub fn list(&self) -> Result<Vec<PlaybackHistoryEntry>, String> {
+        self.recent_entries(HISTORY_LIST_LIMIT)
+    }
+
+    /// Only for explicit, background queue sorting. Startup and ordinary
+    /// history displays must keep their small, bounded working set.
+    pub fn list_all_history(&self) -> Result<Vec<PlaybackHistoryEntry>, String> {
+        self.recent_entries(HISTORY_LIMIT)
+    }
+
+    fn recent_entries(&self, limit: usize) -> Result<Vec<PlaybackHistoryEntry>, String> {
         let transaction = self
             .database
             .begin_read()
@@ -19,7 +29,7 @@ impl PlaybackStore {
         for item in by_updated
             .iter()
             .map_err(|error| format!("failed to scan playback history index: {error}"))?
-            .take(HISTORY_LIST_LIMIT)
+            .take(limit)
         {
             let (_, path) =
                 item.map_err(|error| format!("failed to read playback history index: {error}"))?;
@@ -34,6 +44,23 @@ impl PlaybackStore {
         Ok(entries)
     }
 
+    pub fn resume_position(&self, path: &str) -> Result<f64, String> {
+        let transaction = self
+            .database
+            .begin_read()
+            .map_err(|error| format!("failed to read playback history: {error}"))?;
+        let by_path = transaction
+            .open_table(HISTORY_BY_PATH)
+            .map_err(|error| format!("failed to open playback history table: {error}"))?;
+        let Some(stored) = get_by_normalized_or_legacy_key(&by_path, path)? else {
+            return Ok(0.0);
+        };
+        let entry = decode_entry(stored.value())?;
+        Ok(resume_position_for_entry(entry.position, entry.duration))
+    }
+}
+
+impl PlaybackStore {
     pub fn remember(
         &mut self,
         update: PlaybackHistoryUpdate,
@@ -90,21 +117,6 @@ impl PlaybackStore {
         transaction
             .commit()
             .map_err(|error| format!("failed to commit playback history: {error}"))
-    }
-
-    pub fn resume_position(&self, path: &str) -> Result<f64, String> {
-        let transaction = self
-            .database
-            .begin_read()
-            .map_err(|error| format!("failed to read playback history: {error}"))?;
-        let by_path = transaction
-            .open_table(HISTORY_BY_PATH)
-            .map_err(|error| format!("failed to open playback history table: {error}"))?;
-        let Some(stored) = get_by_normalized_or_legacy_key(&by_path, path)? else {
-            return Ok(0.0);
-        };
-        let entry = decode_entry(stored.value())?;
-        Ok(resume_position_for_entry(entry.position, entry.duration))
     }
 
     pub fn clear(&mut self) -> Result<Vec<PlaybackHistoryEntry>, String> {

@@ -27,7 +27,8 @@ openplayer-renderer = { path = "../../../crates/openplayer-renderer" }
 openplayer-backend-mpv = { path = "../../../crates/openplayer-backend-mpv" }
 openplayer-core = { path = "../../../crates/openplayer-core" }
 openplayer-media = { path = "../../../crates/openplayer-media" }
-openplayer-plugin-sdk = { path = "../../../crates/openplayer-plugin-sdk", features = ["confirm-button"] }
+openplayer-plugin-sdk = { path = "../../../crates/openplayer-plugin-sdk", features = ["confirm-button", "queue"] }
+fastrand = "2"
 dirs = "7"
 anyhow = "1"
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false }
@@ -58,6 +59,8 @@ jiff = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openplayer-isolation = { path = "../../../crates/openplayer-isolation" }
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+gpui-wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24", default-features = false }
 gpui-platform = { package = "gpui-fast-platform", version = "=0.1.24", default-features = false, features = ["x11", "wayland"] }
 libc = "0.2"
 memmap2 = "0.9"
@@ -71,6 +74,7 @@ gpui-platform = { package = "gpui-fast-platform", version = "=0.1.24", default-f
 libc = "0.2"
 security-framework = "3"
 objc2 = "0.6"
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVPixelBuffer"] }
 objc2-core-foundation = {version = "0.3", default-features=false, features=["CFCGTypes","objc2"]}
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSProcessInfo"] }
 gpui-apple = { package = "gpui-fast-apple", version = "=0.1.24", default-features = false }
@@ -110,6 +114,7 @@ windows = { version = "0.62", features = [
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"
 features = [
+  "Wdk_Graphics_Direct3D",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
@@ -122,6 +127,7 @@ features = [
   "Win32_System_Pipes",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_Performance",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_JobObjects",
@@ -134,6 +140,9 @@ features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

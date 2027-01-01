@@ -1,4 +1,34 @@
 {
+  "queueSort": {
+    "smart": "Intelligent",
+    "episode": "Staffel und Folge",
+    "name": "Dateiname",
+    "pinyin": "Pinyin",
+    "music": "Künstler, Album und Titel",
+    "added": "Hinzugefügt",
+    "modified": "Geändert",
+    "size": "Dateigröße",
+    "duration": "Dauer",
+    "resolution": "Auflösung",
+    "fps": "Bildrate",
+    "type": "Dateityp",
+    "recent": "Zuletzt gespielt",
+    "unplayed": "Ungespielte zuerst",
+    "shuffle": "Einmal mischen",
+    "recursive": "Unterordner einbeziehen",
+    "scanning": "Suche · {count} gefunden",
+    "empty": "Keine abspielbaren Medien in diesem Ordner"
+  },
+  "playbackGpu": {
+    "device": "Wiedergabe-GPU",
+    "deviceDescription": "Nach Neustart für D3D11 und die Standarddekodierung. Bei Ausfall automatisch. Zwischenbilder und neuronales Rendering haben eigene GPU-Einstellungen.",
+    "auto": "Automatisch",
+    "missing": "Nicht verfügbar · Automatisch",
+    "vulkan": "Vulkan Video ausprobieren (experimentell)",
+    "vulkanDescription": "Vulkan Video für die Hardwaredekodierung zulassen. Der Vulkan-Renderer versucht zuerst kompatible Plattformdecoder. Diese Einstellung wechselt den Renderer nicht.",
+    "renderer": "Vulkan-Rendering (experimentell)",
+    "rendererDescription": "Ab dem nächsten Start nutzt die Wiedergabe lokaler Videos die gewählte GPU. Schlägt die Bildfreigabe beim Start fehl, wird D3D11 verwendet. Streams bleiben unverändert."
+  },
   "iconNames": {
     "bookmark": "Lesezeichen",
     "camera": "Screenshot",
@@ -345,6 +375,7 @@
       "openMedia": "Medium öffnen",
       "togglePlayback": "Wiedergabe / Pause",
       "restart": "Neu starten",
+      "toggleShuffle": "Zufallsmodus umschalten",
       "togglePlaylist": "Wiedergabeliste",
       "seekBackward": "5 Sekunden zurück",
       "seekForward": "5 Sekunden vor",
@@ -362,18 +393,35 @@
     }
   },
   "loop": {
-    "off": {
-      "label": "Keine Wiederholung",
-      "description": "Wiedergabe am Ende stoppen"
-    },
-    "one": {
-      "label": "Einzeln wiederholen",
-      "description": "Aktuelles Medium am Ende neu starten"
+    "order": "Reihenfolge",
+    "sequence": "Der Reihe nach",
+    "shuffle": "Zufällig",
+    "end": "Am Ende",
+    "manual": "Manuell weiter",
+    "through": {
+      "label": "Bis zum Ende",
+      "description": "Vom aktuellen Titel bis zum Ende der Liste spielen"
     },
     "all": {
-      "label": "Wiedergabeliste wiederholen",
-      "description": "Nach jedem Eintrag mit der Warteschlange fortfahren"
+      "label": "Liste wiederholen",
+      "description": "Nach dem letzten Titel eine neue Runde starten"
+    },
+    "one": {
+      "label": "Titel wiederholen",
+      "description": "Aktuellen Titel wiederholen, bis du manuell wechselst"
+    },
+    "off": {
+      "label": "Nur diesen Titel",
+      "description": "Nach diesem Titel stoppen. Manuelles Weiterschalten bleibt möglich."
     }
+  },
+  "playlist": {
+    "allFiles": "Alle Dateien",
+    "upNext": "Als Nächstes",
+    "emptyNext": "Keine weiteren Titel in dieser Runde",
+    "playNext": "Als Nächstes spielen",
+    "remove": "Aus Liste entfernen",
+    "drag": "Zum Sortieren ziehen"
   },
   "hardware": {
     "hardware": "HW",
@@ -418,6 +466,8 @@
     "nativeView": "Native Bedienfelder anzeigen",
     "browserSelection": "Pfad des im Medienbrowser gewählten Eintrags lesen",
     "playbackRead": "Wiedergabestatus und Position lesen",
+    "queueRead": "Wiedergabeliste lesen (nur Titel)",
+    "queueWrite": "Wiedergabeliste und Wiedergabemodus ändern",
     "network": "Auf Netzwerkmedien und angegebene URLs zugreifen",
     "storage": "Plugin-Einstellungen speichern",
     "export": "Lokale Medienausschnitte exportieren",
@@ -1005,7 +1055,7 @@
     "linuxWorkerUnavailable": "Die Sandbox konnte nicht gestartet werden. Die Datei wurde nicht geöffnet. Prüfen Sie, ob bubblewrap installiert ist und Benutzer-Namensräume verfügbar sind.",
     "workerStopped": "Der Wiedergabeprozess wurde beendet. Öffne die Datei erneut.",
     "speed": "Wiedergabegeschwindigkeit",
-    "loopMode": "Wiederholmodus",
+    "loopMode": "Wiedergabemodus",
     "videoLayout": "Videoansicht",
     "videoFit": "Einpassen",
     "videoFitDescription": "Ganzes Bild anzeigen",
@@ -1129,6 +1179,11 @@
     }
   },
   "monitor": {
+    "renderer": "Renderer",
+    "hostMemory": "App-RAM",
+    "workerMemory": "Worker-RAM",
+    "dedicatedGpu": "Dedizierter VRAM",
+    "sharedGpu": "Geteilter VRAM",
     "videoRate": "Videobitrate",
     "audioRate": "Audiobitrate",
     "color": "Farbe",
@@ -1136,6 +1191,16 @@
     "target": "Rendergröße",
     "submitted": "Übermittelt",
     "dxgi": "DXGI",
+    "wall95": "Frame P95",
+    "wall99": "Frame P99",
+    "update95": "Update P95",
+    "prepare95": "Vorbereitung P95",
+    "draw95": "Zeichnen P95",
+    "shared95": "Textur P95",
+    "present95": "Ausgabe P95",
+    "nr95": "NR GPU P95",
+    "retry": "Neue Versuche",
+    "wait95": "Warten P95",
     "nr": "NR",
     "generated": "Generiert",
     "cpu": "CPU-Präsentation",
@@ -1161,7 +1226,7 @@
     "stop": "Wiedergabe stoppen",
     "play": "Abspielen",
     "pause": "Pausieren",
-    "openLoopMode": "Wiederholmodus wählen",
+    "openLoopMode": "Wiedergabemodus wählen",
     "volume": "Lautstärke",
     "mute": "Stummschalten",
     "unmute": "Ton einschalten",

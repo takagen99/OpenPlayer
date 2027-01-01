@@ -25,6 +25,11 @@ enum Request {
     #[cfg(test)]
     Stall,
     Probe(Input),
+    #[cfg(windows)]
+    ShellThumbnail {
+        bytes: u64,
+        edge: usize,
+    },
     Create(usize, usize),
     Filter(String),
     Begin(Input, String),
@@ -41,7 +46,7 @@ enum Frame {
     Ready(FrameMeta, i64),
 }
 
-// Three browser slots and one dedicated interactive slot at most when idle.
+// Three browser slots and one interactive slot at most when idle.
 // Never reuse an mpv context across unrelated requests or cache a live input.
 static IDLE: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
@@ -56,6 +61,8 @@ struct Slot(Option<Worker>);
 
 impl Slot {
     fn acquire() -> Result<Self> {
+        // Prefer reusing the warm worker for a lone hover. Leave the others
+        // available for a burst of thumbnails, then release them promptly.
         while let Some(worker) = IDLE.lock().unwrap().pop() {
             worker.process.set_idle_deadline(None);
             if worker.process.running() {
@@ -80,10 +87,19 @@ impl Drop for Slot {
         let Some(worker) = self.0.take() else { return };
         if worker.process.running() && matches!(worker.request::<bool>(&Request::Reset), Ok(true)) {
             let mut slots = IDLE.lock().unwrap();
+            #[cfg(windows)]
+            slots.retain(|slot| slot.process.running());
             if slots.len() < 4 {
+                let now = Instant::now();
+                #[cfg(windows)]
+                if let Some(previous) = slots.last() {
+                    previous
+                        .process
+                        .set_idle_deadline(Some(now + Duration::from_secs(1)));
+                }
                 worker
                     .process
-                    .set_idle_deadline(Some(Instant::now() + Duration::from_secs(5)));
+                    .set_idle_deadline(Some(now + Duration::from_secs(5)));
                 slots.push(worker);
             }
         }
@@ -207,6 +223,21 @@ pub(super) fn serve(io: &mut Pipe) -> Result<()> {
                 let info = inspect_input(&source.0, "protocol_whitelist=file").ok();
                 io.send(&info)?;
             }
+            #[cfg(windows)]
+            Request::ShellThumbnail { bytes, edge } => {
+                use openplayer_isolation::{AccessMode, access_mode, thumbnail};
+                ensure!(
+                    access_mode() == AccessMode::Sandbox && decoder.is_none() && lease.is_none(),
+                    "Shell thumbnails require a fresh isolated worker"
+                );
+                thumbnail::validate(bytes, edge)?;
+                let stream = thumbnail::Stream::new(io, bytes)?;
+                let source = Lease::for_thumbnail(stream)?;
+                // Shut down all demuxer callbacks before the final reply.
+                let frame = crate::player::shell_thumbnail::sample(&source.0, edge)?;
+                drop(source);
+                return thumbnail::finish(io, edge, &frame);
+            }
             Request::Create(w, h) => {
                 decoder = SoftwareDecoder::new(w, h);
                 io.send(&decoder.is_some())?;
@@ -260,23 +291,41 @@ pub(super) fn serve(io: &mut Pipe) -> Result<()> {
 mod tests {
     use super::*;
 
+    use super::super::silent_wav;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "measures real preview workers in an otherwise idle test process"]
+    fn measure_preview_residency() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("synthetic.wav");
+        silent_wav(&path)?;
+        let slots: Vec<_> = (0..4).map(|_| Slot::acquire()).collect::<Result<_>>()?;
+        let mut workers = Vec::new();
+        for slot in &slots {
+            let worker = slot.worker();
+            let input = Input::open(&worker.process, &path)?;
+            let info: Option<MediaInfo> = worker.request(&Request::Probe(input))?;
+            assert!(info.is_some());
+            workers.push(worker.process.clone());
+        }
+        drop(slots);
+        let start = Instant::now();
+        for (ms, expected) in [(0, 4), (1500, 1), (5500, 0)] {
+            std::thread::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed()));
+            let live = workers.iter().filter(|p| p.running()).count();
+            eprintln!("preview idle_ms={ms} live={live}");
+            assert_eq!(live, expected);
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg_attr(target_os = "linux", ignore = "run with OPENPLAYER_TEST_BWRAP=1")]
     fn worker_reads_only_the_granted_fixture_and_releases_on_timeout() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("synthetic.wav");
-        let mut data = b"RIFF".to_vec();
-        data.extend(16_036_u32.to_le_bytes());
-        data.extend(b"WAVEfmt ");
-        data.extend(16_u32.to_le_bytes());
-        data.extend([1, 0, 1, 0]);
-        data.extend(8000_u32.to_le_bytes());
-        data.extend(16000_u32.to_le_bytes());
-        data.extend([2, 0, 16, 0]);
-        data.extend(b"data");
-        data.extend(16000_u32.to_le_bytes());
-        data.resize(16044, 0);
-        std::fs::write(&path, data)?;
+        silent_wav(&path)?;
         let worker = Worker::start(Role::Preview, true)?;
         assert_ne!(worker.process.id(), std::process::id());
         assert_eq!(

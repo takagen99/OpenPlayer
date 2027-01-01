@@ -3,6 +3,8 @@
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[cfg(target_os = "linux")]
 mod bubblewrap;
+#[cfg(target_os = "linux")]
+pub use bubblewrap::recording_remux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -16,7 +18,13 @@ mod notice;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]
+mod resident;
+#[cfg(windows)]
+pub use resident::{ProcessMemory, process_memory};
+#[cfg(windows)]
 mod security;
+#[cfg(windows)]
+pub mod thumbnail;
 #[cfg(windows)]
 pub use notice::{Signal, Subscription};
 #[cfg(windows)]
@@ -213,6 +221,8 @@ impl Process {
     }
 }
 
+static WATCH: OnceLock<Mutex<Vec<Weak<Process>>>> = OnceLock::new();
+
 impl Process {
     /// Bound idle residency for cached workers. Reserve a worker again by
     /// clearing this deadline before issuing another request.
@@ -223,7 +233,6 @@ impl Process {
     fn supervise(self: &Arc<Self>) -> Result<()> {
         // One sleeping watchdog for all roles. Termination also releases
         // blocked reads and writes on the control channel.
-        static WATCH: OnceLock<Mutex<Vec<Weak<Process>>>> = OnceLock::new();
         let entries = WATCH.get_or_init(Default::default);
         let mut list = entries.lock().unwrap();
         if list.is_empty() {
@@ -271,12 +280,13 @@ pub struct Worker {
 
 impl Worker {
     #[cfg(windows)]
-    fn launch(role: Role, harness: bool) -> Result<Self> {
+    fn launch(role: Role, harness: bool, shell_root: Option<&Path>) -> Result<Self> {
         let (input, child_out) = io::pipe()?;
         let (child_in, output) = io::pipe()?;
         let process = Arc::new(process::launch(
             role,
             harness,
+            shell_root,
             child_in.as_handle(),
             child_out.as_handle(),
         )?);
@@ -295,19 +305,25 @@ impl Worker {
     pub fn start(role: Role, harness: bool) -> Result<Self> {
         #[cfg(target_os = "macos")]
         let worker = macos::launch(role, harness)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let worker = Self::launch(role, harness)?;
+        #[cfg(windows)]
+        let worker = Self::launch(role, harness, None)?;
         worker.process.supervise()?;
+        worker.handshake(role)?;
+        Ok(worker)
+    }
+
+    fn handshake(&self, role: Role) -> Result<()> {
         let expected = (role, access_mode());
-        worker.with_pipe(Duration::from_secs(10), |io| {
+        self.with_pipe(Duration::from_secs(10), |io| {
             io.send(&expected)?;
             ensure!(
                 io.recv::<(Role, AccessMode)>()? == expected,
                 "wrong media worker policy"
             );
             Ok(())
-        })?;
-        Ok(worker)
+        })
     }
 
     /// Serialize whole transactions. A framing error invalidates the connection.

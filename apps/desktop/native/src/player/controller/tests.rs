@@ -15,6 +15,34 @@ fn test_controller(directory: &Path) -> Result<Controller> {
 }
 
 #[test]
+fn media_favorite_index_follows_toggles_and_profile_reload() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let a = root.join("第一集.mp4");
+    let b = root.join("Clip.mkv");
+    let alias = root.join("CLIP.MKV");
+    let mut player = test_controller(root)?;
+    assert!(!player.is_media_favorite(&a));
+    player.toggle_favorite_media(a.clone());
+    assert!(player.is_media_favorite(&a));
+    player.toggle_favorite_media(b.clone());
+    assert!(player.is_media_favorite(&alias));
+    assert_eq!(player.favorite_media(), [a.clone(), b.clone()]);
+    drop(player);
+    let mut player = test_controller(root)?;
+    assert_eq!(player.favorite_media(), [a.clone(), b.clone()]);
+    assert!(player.is_media_favorite(&alias));
+    player.toggle_favorite_media(alias.clone());
+    assert!(!player.is_media_favorite(&b));
+    player.toggle_favorite_directory(root.to_owned());
+    assert!(player.is_media_favorite(&a));
+    player.toggle_favorite_media(a.clone());
+    assert!(player.favorite_media().is_empty());
+    assert!(!player.is_media_favorite(&a));
+    Ok(())
+}
+
+#[test]
 fn media_errors_show_localized_guidance_instead_of_raw_mpv_codes() -> Result<()> {
     use crate::player::locale::{LANGUAGES, label};
     use libmpv2::{Error::Raw, mpv_error};
@@ -71,6 +99,27 @@ fn mouse_and_idle_preferences_are_independent_of_keyboard_shortcuts() -> Result<
     assert_eq!(c.ui.mouse, MouseBindings::default());
     assert_eq!(c.ui.hide_delay, 0);
     Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn replacement_requires_load_and_restart_but_never_hides_errors_or_timeout() {
+    let now = Instant::now();
+    let mut pending = Replacement::default();
+    assert!(!pending.waiting(now));
+    pending.deadline = Some(now + Duration::from_millis(300));
+    pending.events.file_ended = true;
+    pending.events.restarted = true;
+    assert!(pending.waiting(now));
+    pending.events.restarted = false;
+    pending.events.load = Some(Ok(()));
+    assert!(pending.waiting(now));
+    assert!(!pending.waiting(now + Duration::from_millis(300)));
+    pending.events.restarted = true;
+    assert!(!pending.waiting(now));
+    pending.events.restarted = false;
+    pending.events.load = Some(Err(libmpv2::Error::Raw(-1)));
+    assert!(!pending.waiting(now));
 }
 
 #[cfg(windows)]
@@ -274,6 +323,59 @@ fn snapshots_share_lists_and_keep_previous_selection_and_bindings() -> Result<()
 }
 
 #[test]
+fn edits_preserve_playing_identity_navigation_and_private_preferences() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let mut c = test_controller(profile.path())?;
+    assert_eq!(c.ui.loop_mode, "through");
+    let paths = ["first.mp4", "second.mp4", "third.mp4"].map(|name| profile.path().join(name));
+    for path in &paths {
+        fs::write(path, [])?;
+    }
+    c.execute(PlaybackCommand::Open(
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+    ))?;
+    let original = c.snapshot();
+    let generation = c.media_generation();
+    assert_eq!(original.upcoming.as_ref(), [1, 2]);
+    assert!(c.action("queueMode", json!([true, "bad"])).is_err());
+    assert_eq!(c.queue_revision(), original.queue_revision);
+    assert!(!c.ui.shuffle);
+    c.control_setting("queueMode", json!([true, "one"]))?;
+    assert_eq!(c.queue_revision(), original.queue_revision + 1);
+    let shuffled = c.snapshot();
+    c.action("loop", json!("through"))?;
+    assert!(Arc::ptr_eq(&shuffled.upcoming, &c.ui.upcoming));
+    c.action("queuePlayNext", json!(2))?;
+    c.action("queueMove", json!([0, 2]))?;
+    assert_eq!(c.ui.queue_id(), original.queue_id());
+    assert_eq!(c.playlist_path(false, 2), Some(paths[0].as_path()));
+    assert_eq!(c.ui.upcoming[0], 1);
+    let revision = c.queue_revision();
+    assert!(c.action("queueRemove", json!(2)).is_err());
+    assert!(c.apply_permutation(&[0, 0, 1]).is_err());
+    assert_eq!(c.queue_revision(), revision);
+    c.action("queueRemove", json!(0))?;
+    assert_eq!(c.ui.queue_id(), original.queue_id());
+    assert_eq!(c.ui.upcoming.as_ref(), [0]);
+    assert_eq!(c.media_generation(), generation);
+    c.execute(PlaybackCommand::Next)?;
+    assert_eq!(c.ui.queue_id(), Some(original.queue_ids[2]));
+    c.execute(PlaybackCommand::Previous)?;
+    assert_eq!(c.ui.queue_id(), original.queue_id());
+    c.action("incognito", json!(true))?;
+    c.action("loop", json!("all"))?;
+    assert!(c.queue_history().is_empty() && c.queue_history_path().is_none());
+    drop(c);
+    let c = test_controller(profile.path())?;
+    assert!(c.ui.shuffle);
+    assert_eq!(c.ui.loop_mode, "all");
+    Ok(())
+}
+
+#[test]
 fn failed_startup_can_retry_the_queued_file() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let path = profile.path().join("retry.mp4");
@@ -288,6 +390,40 @@ fn failed_startup_can_retry_the_queued_file() -> Result<()> {
     controller.execute(PlaybackCommand::Restart)?;
     assert!(controller.awaiting_playback_core());
     assert!(controller.snapshot().error.is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn speculative_resume_outside_the_recent_page_respects_busy_and_private_profiles() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let mut c = test_controller(profile.path())?;
+    let file = profile.path().join("older.mp4");
+    let paths = std::slice::from_ref(&file);
+    let mut writer = c.store()?;
+    let mut entries = writer
+        .remember(PlaybackHistoryUpdate {
+            path: file.to_string_lossy().into_owned(),
+            name: None,
+            position: 42.,
+            duration: 100.,
+            updated_at: None,
+        })
+        .map_err(anyhow::Error::msg)?;
+    let mut different = entries.remove(0);
+    different.path = "another.mp4".into();
+    c.set_history(vec![different; crate::playback_store::HISTORY_LIST_LIMIT]);
+    assert!(c.startup_file(paths).is_none());
+    drop(writer);
+    assert_eq!(c.startup_file(paths).unwrap().resume, 42.);
+    assert_eq!(
+        c.startup_file(&[profile.path().join("new.mp4")])
+            .unwrap()
+            .resume,
+        0.
+    );
+    c.ui.incognito = true;
+    assert_eq!(c.startup_file(paths).unwrap().resume, 0.);
     Ok(())
 }
 
@@ -329,6 +465,10 @@ fn first_local_file_preloads_paused_and_attaches_only_once() -> Result<()> {
         0.
     );
     c.ui.incognito = false;
+    c.playback.volume = 37.;
+    c.playback.playback_speed = 1.25;
+    c.playback.video_fill = true;
+    c.ui.muted = true;
     let startup = c.startup_file(std::slice::from_ref(&file)).unwrap();
     assert_eq!(startup.resume, 0.625);
     let mpv = Arc::new(headless()?);
@@ -344,10 +484,23 @@ fn first_local_file_preloads_paused_and_attaches_only_once() -> Result<()> {
     c.playback.hwdec_mode = "hardware".into();
     assert!(!c.accept_preload(&startup, &mpv));
     c.playback.hwdec_mode = "software".into();
+    c.playback.volume = 41.;
+    assert!(!c.accept_preload(&startup, &mpv));
+    c.playback.volume = 37.;
+    c.ui.muted = false;
+    assert!(!c.accept_preload(&startup, &mpv));
+    c.ui.muted = true;
+    c.playback.video_fill = false;
+    assert!(!c.accept_preload(&startup, &mpv));
+    c.playback.video_fill = true;
     assert!(c.accept_preload(&startup, &mpv));
     c.prepare_first_frame(&mpv)?;
     c.attach_playback_core(mpv.clone())?;
     assert_eq!(mpv.get_property::<i64>("playlist/0/id")?, id);
+    assert_eq!(mpv.get_property::<f64>("volume")?, 37.);
+    assert_eq!(mpv.get_property::<f64>("speed")?, 1.25);
+    assert_eq!(mpv.get_property::<f64>("panscan")?, 1.);
+    assert!(mpv.get_property::<bool>("mute")?);
     assert!(mpv.get_property::<bool>("pause")?);
     c.release_startup_clock();
     assert!(!mpv.get_property::<bool>("pause")?);
@@ -395,6 +548,41 @@ fn switching_local_and_network_requires_a_new_core_in_both_directions() -> Resul
     assert!(c.should_release_playback_core());
     assert!(worker.get_property::<String>("path").is_err());
     assert!(c.attach_playback_core(worker).is_err());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn playback_gpu_and_decoder_preferences_survive_private_sessions() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    {
+        let mut c = test_controller(profile.path())?;
+        assert_eq!(c.hardware_decode(), openplayer_backend_mpv::AUTO_HWDEC);
+        c.action("incognito", json!(true))?;
+        c.action("windowsPlaybackGpu", json!("10de:2208@01:00.0"))?;
+        c.action("windowsVulkanRenderer", json!(true))?;
+        assert_eq!(c.hardware_decode(), openplayer_backend_mpv::AUTO_HWDEC);
+        c.action("windowsVulkanVideo", json!(true))?;
+        assert_eq!(
+            c.hardware_decode(),
+            backend::DecodePath::windows(true).hwdec()
+        );
+        c.action("toggleDecode", Value::Null)?;
+        assert_eq!(c.hardware_decode(), "no");
+    }
+    let mut c = test_controller(profile.path())?;
+    assert_eq!(c.ui.playback_gpu.as_deref(), Some("10de:2208@01:00.0"));
+    assert!(c.ui.vulkan_video && c.ui.vulkan_renderer && c.ui.incognito);
+    c.action("toggleDecode", Value::Null)?;
+    assert_eq!(
+        c.hardware_decode(),
+        backend::DecodePath::windows(true).hwdec()
+    );
+    c.action("windowsVulkanVideo", json!(false))?;
+    assert!(c.ui.vulkan_renderer);
+    c.action("windowsVulkanRenderer", json!(false))?;
+    assert!(!c.ui.vulkan_renderer);
+    assert_eq!(c.hardware_decode(), openplayer_backend_mpv::AUTO_HWDEC);
     Ok(())
 }
 
@@ -550,6 +738,53 @@ fn local_video_loops_without_polling_and_only_reports_automatic_wraps() -> Resul
 }
 
 #[test]
+fn rapid_arrow_seeks_accumulate_and_settle_only_on_the_current_timeline() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let video = profile.path().join("arrows.y4m");
+    let mut data = b"YUV4MPEG2 W16 H16 F5:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..150 {
+        data.extend_from_slice(b"FRAME\n");
+        data.extend([80; 384]);
+    }
+    fs::write(&video, data)?;
+    let mut c = Controller::with_storage(profile.path().into(), vec![video]);
+    let mpv = Arc::new(headless()?);
+    c.attach_playback_core(mpv.clone())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !c.ui.loaded || c.ui.duration <= 0. {
+        c.refresh(Instant::now())?;
+        anyhow::ensure!(Instant::now() < deadline, "media load timeout");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c.execute(PlaybackCommand::SetPaused(true))?;
+    let at = Instant::now();
+    let start = c.ui.position;
+    assert!(!c.key_seek(5., at)?);
+    assert_eq!(c.ui.position, start + 5.);
+    assert!(c.key_seek(5., at + Duration::from_millis(40))?);
+    c.ui.position = 8.; // Simulate a preview frame before the target.
+    assert!(c.key_seek(5., at + Duration::from_millis(80))?);
+    assert!((c.ui.position - start - 15.).abs() < 0.001);
+    assert!(c.key_seek(-5., at + Duration::from_millis(120))?);
+    c.finish_key_seek()?;
+    assert!((c.ui.position - start - 10.).abs() < 0.001);
+    assert!(mpv.get_property::<bool>("pause")?);
+    let later = at + Duration::from_secs(1);
+    assert!(!c.key_seek(5., later)?);
+    assert!(c.key_seek(5., later + Duration::from_millis(40))?);
+    c.execute(PlaybackCommand::SeekTo(3.))?;
+    c.finish_key_seek()?;
+    assert_eq!(c.ui.position, 3.);
+    assert!(!c.key_seek(5., later)?);
+    assert!(c.key_seek(5., later + Duration::from_millis(40))?);
+    c.execute(PlaybackCommand::Stop)?;
+    c.finish_key_seek()?;
+    assert!(c.key_seek.is_none());
+    assert_eq!(c.ui.position, 0.);
+    Ok(())
+}
+
+#[test]
 fn headless_session_switches_seeks_stops_and_reopens() -> Result<()> {
     fn attach(controller: &mut Controller) -> Result<()> {
         let mpv = headless()?;
@@ -601,6 +836,8 @@ fn headless_session_switches_seeks_stops_and_reopens() -> Result<()> {
         assert!(controller.needs_local_worker());
     }
     attach(&mut controller)?;
+    #[cfg(windows)]
+    assert!(controller.replacing_playing_file().is_none());
     wait_until(&mut controller, |c| c.ui.loaded && c.ui.duration > 0.)?;
     let before = controller.snapshot();
     assert!(!before.tracks.is_empty());
@@ -625,6 +862,8 @@ fn headless_session_switches_seeks_stops_and_reopens() -> Result<()> {
         let session = controller
             .restart_snapshot()
             .context("missing local session")?;
+        // Match the real handoff before the new controller opens the same profile.
+        controller.flush_for_restart();
         let mut restored = test_controller(profile.path())?;
         restored.resume_after_restart(session)?;
         attach(&mut restored)?;
@@ -664,8 +903,22 @@ fn headless_session_switches_seeks_stops_and_reopens() -> Result<()> {
     assert!(controller.snapshot().media.is_none());
     controller.execute(PlaybackCommand::Restart)?;
     attach(&mut controller)?;
+    #[cfg(windows)]
+    assert!(controller.replacing_playing_file().is_none());
     wait_until(&mut controller, |c| c.ui.loaded && c.ui.advancing)?;
     assert_eq!(controller.ui.queue_index, Some(1));
+    #[cfg(windows)]
+    {
+        controller.execute(PlaybackCommand::Previous)?;
+        assert!(controller.replacing_playing_file().is_some());
+        wait_until(&mut controller, |c| c.ui.loaded && c.ui.advancing)?;
+        assert!(controller.replacing_playing_file().is_none());
+        controller.execute(PlaybackCommand::SetPaused(true))?;
+        wait_until(&mut controller, |c| !c.ui.playing)?;
+        controller.execute(PlaybackCommand::Next)?;
+        assert!(controller.replacing_playing_file().is_none());
+        wait_until(&mut controller, |c| c.ui.loaded && c.ui.advancing)?;
+    }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         // A decoder exit must keep the host and its queue intact, and must

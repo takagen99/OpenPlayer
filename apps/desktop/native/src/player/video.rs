@@ -2,6 +2,7 @@ mod captions;
 mod color;
 mod frame_generation;
 mod metrics;
+pub(super) use metrics::finish_render_benchmark;
 mod viewport;
 pub(super) use viewport::{Viewport, ViewportSurface};
 
@@ -12,7 +13,7 @@ use super::{
 use anyhow::{Context, Result, anyhow};
 use gpui::{Bounds, DevicePixels, Window, WindowCompositionSurface, point, px};
 use openplayer_backend_mpv::Mpv;
-use openplayer_renderer::{RenderContext, create_device};
+use openplayer_renderer::{RenderContext, create_device, win32::Backend};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use tokio::sync::mpsc::Receiver;
 use windows::{
@@ -57,7 +58,8 @@ pub(super) struct VideoRenderer {
     warming: Option<frame_generation::Warmup>,
     redraw: bool,
     pub(super) retry_requested: bool,
-    metrics: Option<metrics::Metrics>,
+    metrics: Option<Box<metrics::Metrics>>,
+    benchmark_stages: bool,
     cadence: Option<openplayer_renderer::Cadence>,
     benchmark_frames: bool,
     pub(super) submitted_video: bool,
@@ -309,17 +311,16 @@ impl std::fmt::Display for WorkerUnavailable {
 }
 
 impl PreparedVideo {
-    fn create(adapter: Option<u32>, direct: bool, isolated: bool) -> Result<Self> {
+    fn create(
+        adapter: Option<u32>,
+        direct: bool,
+        isolated: bool,
+        backend: Backend,
+    ) -> Result<Self> {
         if isolated {
-            let ready = Renderer::start(adapter, direct, false).context(WorkerUnavailable)?;
-            return Ok(Self {
-                preloaded: None,
-                device: ready.device,
-                immediate: ready.context,
-                mpv: ready.mpv,
-                render: ready.render,
-                updates: ready.updates,
-            });
+            let ready =
+                Renderer::start(adapter, direct, false, backend).context(WorkerUnavailable)?;
+            return Ok(Self::from_worker(ready));
         }
         let (device, immediate) = create_device(adapter)?;
         let mpv = Arc::new(if direct {
@@ -338,14 +339,26 @@ impl PreparedVideo {
         })
     }
 
-    pub(super) fn start(adapter: Option<u32>, isolated: bool) -> Preparation {
-        Self::start_with_file(adapter, isolated, None)
+    fn from_worker(ready: super::isolation::playback::Ready) -> Self {
+        Self {
+            preloaded: None,
+            device: ready.device,
+            immediate: ready.context,
+            mpv: ready.mpv,
+            render: ready.render,
+            updates: ready.updates,
+        }
+    }
+
+    pub(super) fn start(adapter: Option<u32>, isolated: bool, backend: Backend) -> Preparation {
+        Self::start_with_file(adapter, isolated, None, backend)
     }
 
     pub(super) fn start_with_file(
         adapter: Option<u32>,
         isolated: bool,
         file: Option<StartupFile>,
+        backend: Backend,
     ) -> Preparation {
         let (tx, rx) = tokio::sync::oneshot::channel();
         // No join from the UI thread. DXGI initialization can send window messages.
@@ -353,7 +366,15 @@ impl PreparedVideo {
             .name("prepare-video".into())
             .spawn(move || {
                 if !tx.is_closed() {
-                    let ready = Self::create(adapter, true, isolated).map(|mut ready| {
+                    openplayer_renderer::Cadence::mark_startup("prepare_begin");
+                    let ready = if isolated && backend == Backend::D3d11 {
+                        Renderer::prepare_d3d11(adapter)
+                            .context(WorkerUnavailable)
+                            .map(Self::from_worker)
+                    } else {
+                        Self::create(adapter, true, isolated, backend)
+                    }
+                    .map(|mut ready| {
                         if let Some(file) = file
                             && !tx.is_closed()
                             && file.preload(&ready.mpv).unwrap_or(false)
@@ -362,6 +383,7 @@ impl PreparedVideo {
                         }
                         ready
                     });
+                    openplayer_renderer::Cadence::mark_startup("prepare_done");
                     let _ = tx.send(ready);
                 }
             })
@@ -369,6 +391,14 @@ impl PreparedVideo {
             eprintln!("Starting video preparation: {error}");
         }
         rx
+    }
+
+    pub(super) fn accept(&self, controller: &mut Controller) -> bool {
+        self.mpv.isolated() == controller.needs_local_worker()
+            && self
+                .preloaded
+                .as_ref()
+                .is_none_or(|file| controller.accept_preload(file, &self.mpv))
     }
 
     pub(super) fn finish(
@@ -386,20 +416,19 @@ impl PreparedVideo {
             updates,
             ..
         } = match result {
-            Some(Ok(ready))
-                if ready.mpv.isolated() == isolated
-                    && ready
-                        .preloaded
-                        .as_ref()
-                        .is_none_or(|file| controller.accept_preload(file, &ready.mpv)) =>
-            {
-                ready
-            }
+            Some(Ok(ready)) => ready,
             failed => {
                 if let Some(Err(error)) = failed {
                     eprintln!("Video preparation failed: {error:#}");
                 }
-                Self::create(adapter, false, isolated)?
+                let backend = controller.preferred_renderer();
+                Self::create(adapter, false, isolated, backend).or_else(|err| {
+                    if adapter.is_none() {
+                        return Err(err);
+                    }
+                    eprintln!("Selected adapter unavailable. Retrying the default device: {err:#}");
+                    Self::create(None, true, isolated, backend)
+                })?
             }
         };
         Ok((
@@ -418,6 +447,7 @@ impl PreparedVideo {
                 redraw: false,
                 retry_requested: false,
                 metrics: None,
+                benchmark_stages: metrics::benchmark_enabled(),
                 cadence: openplayer_renderer::Cadence::from_environment(),
                 benchmark_frames: openplayer_renderer::Cadence::benchmark_enabled(),
                 submitted_video: false,
@@ -432,6 +462,22 @@ impl PreparedVideo {
 }
 
 impl VideoRenderer {
+    pub(super) fn render_path(&self) -> &'static str {
+        if self.render.uses_vulkan() {
+            "Vulkan → DXGI"
+        } else {
+            "D3D11 → DXGI"
+        }
+    }
+
+    pub(super) fn startup_ready(&self) -> bool {
+        self.submitted_video || self.render.prime(false).unwrap_or(true)
+    }
+
+    pub(super) fn idle(&self) {
+        self.render.idle();
+    }
+
     pub(super) fn attach(&mut self, window: &Window) -> Result<()> {
         self.surface = Some(VideoSurface::new(
             window,
@@ -457,10 +503,23 @@ impl VideoRenderer {
     }
 
     pub(super) fn monitor(&mut self, show: bool) {
+        let show = show || self.benchmark_stages;
         if show != self.metrics.is_some() {
-            self.metrics = show.then(metrics::Metrics::new);
+            self.metrics = show.then(|| Box::new(metrics::Metrics::new()));
         }
     }
+    #[cfg(test)]
+    pub(super) fn set_render_case(&mut self, name: Option<&'static str>) {
+        if self.benchmark_stages
+            && let Some(metrics) = &mut self.metrics
+        {
+            metrics.set_case(name);
+        }
+    }
+    pub(super) fn monitor_rows(&self) -> Option<&[metrics::DisplayRow]> {
+        self.metrics.as_ref()?.rows()
+    }
+    #[cfg(test)]
     pub(super) fn report(&self) -> Option<metrics::Report> {
         self.metrics.as_ref().and_then(|m| m.output)
     }
@@ -515,6 +574,7 @@ impl VideoRenderer {
         if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
             return Ok(());
         }
+        let mut timer = self.metrics.as_ref().map(|_| metrics::Frame::new());
         let updated = self.render.updated();
         // An empty render context can be invalidated before the first frame
         // or while seeking. Drawing it would replace the picture with black.
@@ -530,18 +590,44 @@ impl VideoRenderer {
         } else {
             None
         };
+        if let Some(timer) = &mut timer {
+            timer.updated();
+        }
         let resized = surface.resize(&self.immediate, bounds)?;
         #[cfg(test)]
         if resized {
             self.probe_resizes += 1;
         }
         if std::mem::take(&mut self.redraw) || resized || updated {
+            if let Some(timer) = &mut timer {
+                timer.prepared();
+            }
             let texture = unsafe { surface.swap_chain.GetBuffer::<ID3D11Texture2D>(0)? };
             let source = info.is_some_and(|frame| frame.new_frame);
-            self.render.draw(&texture)?;
-            let timer = self.metrics.as_ref().map(|_| std::time::Instant::now());
+            let picture = source || info.is_some_and(|frame| frame.redraw);
+            let first_picture = self.benchmark_frames && !self.submitted_video && picture;
+            if first_picture {
+                openplayer_renderer::Cadence::mark_startup("frame_ready");
+            }
+            self.render
+                .draw_timed(&texture, timer.as_mut().map(|t| &mut t.shared))?;
+            if let Some(timer) = &mut timer {
+                timer.drawn();
+            }
+            if first_picture {
+                openplayer_renderer::Cadence::mark_startup("drawn");
+            }
             let presented = unsafe { surface.swap_chain.Present(0, DXGI_PRESENT(0)) };
             presented.ok()?;
+            let submission = timer.map(|t| {
+                t.finish(metrics::Mode {
+                    path: "plain",
+                    factor: 1,
+                    nr_limit: None,
+                    width: bounds.size.width.0 as u32,
+                    height: bounds.size.height.0 as u32,
+                })
+            });
             if presented.0 == 0 {
                 // Cover both a color-format transition and the ordinary path
                 // bridging an effects resize. Never expose a stale/empty buffer.
@@ -551,7 +637,15 @@ impl VideoRenderer {
                 }
                 // A paused decoder can deliver the initial picture as a redraw.
                 // It releases the start barrier but is not a new source sample.
-                self.submitted_video |= source || info.is_some_and(|frame| frame.redraw);
+                // The paused VO can queue another redraw during the shader
+                // draw. Acknowledge it before the synchronous unpause.
+                if !self.submitted_video && picture {
+                    let _ = self.render.prime(true);
+                }
+                self.submitted_video |= picture;
+                if first_picture {
+                    openplayer_renderer::Cadence::mark_startup("first_submit");
+                }
                 if source && self.benchmark_frames {
                     openplayer_renderer::Cadence::record_source_present();
                 }
@@ -560,21 +654,21 @@ impl VideoRenderer {
                     probe.record_source_present(false);
                 }
             }
-            if let Some(metrics) = &mut self.metrics {
-                metrics.times = Default::default();
-                metrics.extent = [bounds.size.width.0 as u32, bounds.size.height.0 as u32];
-                metrics.submitted(
-                    metrics::sample(&surface.swap_chain),
-                    source,
-                    false,
-                    0,
-                    false,
-                    timer.unwrap().elapsed(),
-                );
+            // The performance monitor and the optional cadence trace can share
+            // one driver query for this submission.
+            let stats = submission
+                .as_ref()
+                .map(|_| metrics::sample(&surface.swap_chain));
+            if let (Some(metrics), Some(sample), Some(submission)) =
+                (&mut self.metrics, stats, submission)
+            {
+                metrics.submitted(sample, source, false, 0, false, submission);
             }
             self.render.report_swap();
             if let Some(cadence) = &mut self.cadence {
-                cadence.submitted(&surface.swap_chain);
+                cadence.submitted_sample(
+                    stats.unwrap_or_else(|| metrics::sample(&surface.swap_chain)),
+                );
             }
         }
         Ok(())
@@ -589,6 +683,179 @@ fn device_bounds(window: &Window) -> Bounds<DevicePixels> {
 #[test]
 #[ignore = "requires D3D11 and ffmpeg"]
 fn isolated_render_resize_seek_and_exit() -> Result<()> {
+    verify_isolated_render(None, "auto-safe", None)
+}
+
+#[test]
+#[ignore = "requires a working Vulkan Video H.264 decoder and D3D11"]
+fn isolated_vulkan_video_decode() -> Result<()> {
+    verify_isolated_render(
+        None,
+        openplayer_backend_mpv::DecodePath::windows(true).hwdec(),
+        Some("vulkan-copy"),
+    )
+}
+
+#[test]
+#[ignore = "requires the native Windows Vulkan renderer, DXGI sharing and ffmpeg"]
+fn isolated_vulkan_render_adapters() -> Result<()> {
+    let devices = super::video_devices::devices();
+    anyhow::ensure!(!devices.is_empty(), "No physical adapters");
+    for adapter in devices {
+        eprintln!("Testing Vulkan rendering on {}", adapter.label);
+        verify_isolated_fixture(
+            Some(adapter.index),
+            "no",
+            None,
+            &["-c:v", "libx264"],
+            Backend::Vulkan,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware H.264 decoding, the Vulkan renderer and ffmpeg"]
+fn isolated_vulkan_render_hardware() -> Result<()> {
+    verify_vulkan_decode("H.264", &["-c:v", "libx264"], "nvdec,d3d11va-copy")
+}
+
+#[test]
+#[ignore = "requires AV1 hardware decoding, the Vulkan renderer and libsvtav1"]
+fn isolated_vulkan_render_av1() -> Result<()> {
+    verify_vulkan_decode(
+        "AV1",
+        &[
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "11",
+            "-svtav1-params",
+            "lp=4",
+        ],
+        "nvdec,d3d11va-copy",
+    )
+}
+
+#[test]
+#[ignore = "requires HEVC Main10 on each adapter, the Vulkan runtime and ffmpeg"]
+fn isolated_vulkan_render_hevc() -> Result<()> {
+    verify_vulkan_decode(
+        "HEVC Main 10",
+        &[
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-x265-params",
+            "pools=4:log-level=error",
+        ],
+        "d3d11va-copy",
+    )
+}
+
+#[cfg(test)]
+fn verify_vulkan_decode(codec: &str, encoder: &[&str], expected: &str) -> Result<()> {
+    let selected = std::env::var("OPENPLAYER_TEST_GPU_INDEX")
+        .ok()
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    let override_decoder = std::env::var("OPENPLAYER_TEST_HWDEC").ok();
+    let mut tested = false;
+    for adapter in super::video_devices::devices() {
+        if selected.is_some_and(|index| index != adapter.index) {
+            continue;
+        }
+        tested = true;
+        for prefer_video in [true, false] {
+            if !prefer_video && override_decoder.is_some() {
+                break;
+            }
+            let hwdec = override_decoder.as_deref().unwrap_or_else(|| {
+                openplayer_backend_mpv::DecodePath::windows(prefer_video).hwdec()
+            });
+            eprintln!("Vulkan {codec} on {} hwdec={hwdec}", adapter.label);
+            verify_isolated_fixture(
+                Some(adapter.index),
+                hwdec,
+                Some(override_decoder.as_deref().unwrap_or(expected)),
+                encoder,
+                Backend::Vulkan,
+            )?;
+        }
+    }
+    anyhow::ensure!(tested, "no matching adapter");
+    Ok(())
+}
+#[test]
+#[ignore = "requires the stock Windows libmpv without the Vulkan render API"]
+fn isolated_unsupported_renderer_retains_isolation() -> Result<()> {
+    assert!(!super::video_devices::has_vulkan_renderer());
+    let video = PreparedVideo::create(None, true, true, Backend::Vulkan)?;
+    assert!(video.mpv.isolated());
+    assert!(!video.render.uses_vulkan());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires D3D11VA H.264 support on each physical device"]
+fn isolated_dxgi_adapters() -> Result<()> {
+    let devices = super::video_devices::devices();
+    anyhow::ensure!(!devices.is_empty(), "No physical adapters");
+    for adapter in devices {
+        eprintln!("Testing {}", adapter.label);
+        verify_isolated_render(Some(adapter.index), "auto-safe", Some("d3d11va"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_isolated_render(adapter: Option<u32>, hwdec: &str, expected: Option<&str>) -> Result<()> {
+    verify_isolated_fixture(
+        adapter,
+        hwdec,
+        expected,
+        &["-c:v", "libx264"],
+        Backend::D3d11,
+    )
+}
+
+#[test]
+#[ignore = "requires D3D11VA HEVC Main10 on every physical adapter and FFmpeg with libx265"]
+fn isolated_dxgi_hevc_main10() -> Result<()> {
+    let devices = super::video_devices::devices();
+    anyhow::ensure!(!devices.is_empty(), "No physical adapters");
+    for adapter in devices {
+        for prefer_vulkan in [false, true] {
+            let hwdec = openplayer_backend_mpv::DecodePath::windows(prefer_vulkan).hwdec();
+            eprintln!("Testing HEVC Main10 on {} with {hwdec}", adapter.label);
+            verify_isolated_fixture(
+                Some(adapter.index),
+                hwdec,
+                Some("d3d11va"),
+                &[
+                    "-c:v",
+                    "libx265",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                    "-x265-params",
+                    "pools=4:log-level=error",
+                ],
+                Backend::D3d11,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn verify_isolated_fixture(
+    adapter: Option<u32>,
+    hwdec: &str,
+    expected: Option<&str>,
+    encoder: &[&str],
+    backend: Backend,
+) -> Result<()> {
     use std::{
         process::Command,
         time::{Duration, Instant},
@@ -597,7 +864,8 @@ fn isolated_render_resize_seek_and_exit() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("isolated 测试.mp4");
     let path = path.to_str().unwrap();
-    let status = Command::new("ffmpeg")
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg
         .args([
             "-loglevel",
             "error",
@@ -613,13 +881,12 @@ fn isolated_render_resize_seek_and_exit() -> Result<()> {
             "aac",
             "-t",
             "6",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            path,
         ])
-        .status()?;
+        .args(encoder);
+    if !encoder.contains(&"-preset") {
+        ffmpeg.args(["-preset", "ultrafast"]);
+    }
+    let status = ffmpeg.arg(path).status()?;
     assert!(status.success());
     let PreparedVideo {
         mpv,
@@ -628,10 +895,15 @@ fn isolated_render_resize_seek_and_exit() -> Result<()> {
         immediate,
         mut updates,
         ..
-    } = PreparedVideo::create(None, true, true)?;
+    } = PreparedVideo::create(adapter, true, true, backend)?;
     assert!(mpv.isolated());
+    assert_eq!(
+        render.uses_vulkan(),
+        backend == Backend::Vulkan,
+        "unexpected render backend"
+    );
     mpv.set_property("pause", true)?;
-    mpv.set_property("hwdec", "auto-safe")?;
+    mpv.set_property("hwdec", hwdec)?;
     mpv.command("loadfile", &[path, "replace"])?;
     let client = mpv.create_client(None)?;
     client.observe_property("osd-width", libmpv2::Format::Int64, 1)?;
@@ -675,6 +947,13 @@ fn isolated_render_resize_seek_and_exit() -> Result<()> {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(mpv.get_property::<String>("path")?, path);
+        if let Some(expected) = expected {
+            let actual = mpv.get_property::<String>("hwdec-current")?;
+            anyhow::ensure!(
+                expected.split(',').any(|candidate| candidate == actual),
+                "expected one of {expected}, got {actual}"
+            );
+        }
         eprintln!(
             "isolated {width} frame, hwdec={:?}",
             mpv.get_property::<String>("hwdec-current")

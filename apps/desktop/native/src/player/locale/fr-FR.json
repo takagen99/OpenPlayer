@@ -1,4 +1,34 @@
 {
+  "queueSort": {
+    "smart": "Tri intelligent",
+    "episode": "Saison et épisode",
+    "name": "Nom de fichier",
+    "pinyin": "Pinyin",
+    "music": "Artiste, album et piste",
+    "added": "Ordre d’ajout",
+    "modified": "Modification",
+    "size": "Taille",
+    "duration": "Durée",
+    "resolution": "Résolution",
+    "fps": "Images par seconde",
+    "type": "Type de fichier",
+    "recent": "Lectures récentes",
+    "unplayed": "Non lus en premier",
+    "shuffle": "Mélanger une fois",
+    "recursive": "Inclure les sous-dossiers",
+    "scanning": "Recherche · {count} trouvés",
+    "empty": "Aucun média lisible dans ce dossier"
+  },
+  "playbackGpu": {
+    "device": "GPU de lecture",
+    "deviceDescription": "Après redémarrage, utilisé pour D3D11 et le décodage par défaut. Choix automatique si indisponible. L’interpolation et le rendu neuronal conservent leur propre GPU.",
+    "auto": "Automatique",
+    "missing": "Indisponible · Automatique",
+    "vulkan": "Essayer Vulkan Video (expérimental)",
+    "vulkanDescription": "Autoriser Vulkan Video pour le décodage matériel. Le moteur Vulkan essaie d’abord les décodeurs compatibles du système. Ce réglage ne change pas le moteur de rendu.",
+    "renderer": "Rendu Vulkan (expérimental)",
+    "rendererDescription": "Après redémarrage, les vidéos locales utilisent le GPU sélectionné. Si le partage des images échoue au démarrage, D3D11 prend le relais. La lecture réseau reste inchangée."
+  },
   "iconNames": {
     "bookmark": "Signet",
     "camera": "Capture",
@@ -345,6 +375,7 @@
       "openMedia": "Ouvrir un média",
       "togglePlayback": "Lecture / Pause",
       "restart": "Recommencer",
+      "toggleShuffle": "Activer ou désactiver la lecture aléatoire",
       "togglePlaylist": "Liste de lecture",
       "seekBackward": "Reculer de 5 secondes",
       "seekForward": "Avancer de 5 secondes",
@@ -362,18 +393,35 @@
     }
   },
   "loop": {
-    "off": {
-      "label": "Sans répétition",
-      "description": "Arrêter la lecture à la fin du média"
-    },
-    "one": {
-      "label": "Répéter le média",
-      "description": "Relancer le média actuel à la fin"
+    "order": "Ordre de lecture",
+    "sequence": "Dans l’ordre",
+    "shuffle": "Aléatoire",
+    "end": "En fin de lecture",
+    "manual": "Passage manuel",
+    "through": {
+      "label": "Jusqu’à la fin",
+      "description": "Continuer à partir du titre actuel jusqu’à la fin de la liste"
     },
     "all": {
       "label": "Répéter la liste",
-      "description": "Passer à l’élément suivant après chaque lecture"
+      "description": "Recommencer une fois la liste terminée"
+    },
+    "one": {
+      "label": "Répéter le titre",
+      "description": "Répéter ce titre jusqu’au changement manuel"
+    },
+    "off": {
+      "label": "Titre actuel seul",
+      "description": "S’arrêter après ce titre. Le passage manuel reste possible."
     }
+  },
+  "playlist": {
+    "allFiles": "Tous les fichiers",
+    "upNext": "À suivre",
+    "emptyNext": "Aucun autre titre pour ce cycle",
+    "playNext": "Lire ensuite",
+    "remove": "Retirer de la liste",
+    "drag": "Faire glisser pour réordonner"
   },
   "hardware": {
     "hardware": "Mat.",
@@ -418,6 +466,8 @@
     "nativeView": "Afficher des panneaux natifs",
     "browserSelection": "Lire le chemin de l’élément choisi dans le navigateur de médias",
     "playbackRead": "Lire l’état et la position de lecture",
+    "queueRead": "Lire les titres de la liste",
+    "queueWrite": "Modifier la liste et le mode de lecture",
     "network": "Accéder aux sources multimédias réseau et aux URL fournies",
     "storage": "Enregistrer les préférences de l’extension",
     "export": "Exporter des extraits de médias locaux",
@@ -1005,7 +1055,7 @@
     "linuxWorkerUnavailable": "Impossible de démarrer le bac à sable. Le fichier n’a pas été ouvert. Vérifiez que bubblewrap est installé et que les espaces de noms utilisateur sont disponibles.",
     "workerStopped": "Le processus de lecture s’est arrêté. Rouvrez le fichier pour réessayer.",
     "speed": "Vitesse de lecture",
-    "loopMode": "Mode de répétition",
+    "loopMode": "Mode de lecture",
     "videoLayout": "Affichage vidéo",
     "videoFit": "Ajuster",
     "videoFitDescription": "Afficher l’image entière",
@@ -1129,6 +1179,11 @@
     }
   },
   "monitor": {
+    "renderer": "Moteur de rendu",
+    "hostMemory": "RAM de l’appli",
+    "workerMemory": "RAM des processus",
+    "dedicatedGpu": "GPU dédiée",
+    "sharedGpu": "GPU partagée",
     "videoRate": "Débit vidéo",
     "audioRate": "Débit audio",
     "color": "Couleur",
@@ -1136,6 +1191,16 @@
     "target": "Taille de rendu",
     "submitted": "Soumis",
     "dxgi": "DXGI",
+    "wall95": "Image P95",
+    "wall99": "Image P99",
+    "update95": "Mise à jour P95",
+    "prepare95": "Préparation P95",
+    "draw95": "Dessin P95",
+    "shared95": "Texture P95",
+    "present95": "Envoi P95",
+    "nr95": "GPU NR P95",
+    "retry": "Nouveaux essais",
+    "wait95": "Attente P95",
     "nr": "NR",
     "generated": "Générées",
     "cpu": "Présentation CPU",
@@ -1161,7 +1226,7 @@
     "stop": "Arrêter la lecture",
     "play": "Lire",
     "pause": "Pause",
-    "openLoopMode": "Choisir le mode de répétition",
+    "openLoopMode": "Choisir le mode de lecture",
     "volume": "Volume",
     "mute": "Couper le son",
     "unmute": "Rétablir le son",

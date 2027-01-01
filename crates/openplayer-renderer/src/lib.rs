@@ -2,6 +2,8 @@
 //! context stays on the render thread. Only coalesced wakeups cross threads.
 #[cfg(windows)]
 mod cadence;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod cgl;
 #[cfg(windows)]
 mod d3d11;
 #[cfg(windows)]
@@ -11,7 +13,11 @@ pub use d3d11::{FrameInfo, create_device};
 #[cfg(windows)]
 pub mod shared;
 mod software;
+#[cfg(windows)]
+pub mod win32;
 pub use software::SoftwareRenderer;
+#[cfg(target_os = "linux")]
+pub mod vulkan;
 
 use anyhow::{Context, Result, anyhow};
 use libmpv2_sys as sys;
@@ -26,21 +32,31 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 pub struct RenderContext {
     raw: NonNull<sys::mpv_render_context>,
     _mpv: Arc<Mpv>,
-    updates: Box<Sender<()>>,
+    updates: Box<Wake>,
+}
+
+enum Wake {
+    Local(Sender<()>),
+    #[cfg(windows)]
+    Worker(openplayer_isolation::Signal),
 }
 
 impl RenderContext {
     fn create(mpv: Arc<Mpv>, params: &mut [sys::mpv_render_param]) -> Result<(Self, Receiver<()>)> {
+        let (sender, receiver) = mpsc::channel(1);
+        Ok((Self::with_wake(mpv, params, Wake::Local(sender))?, receiver))
+    }
+
+    fn with_wake(mpv: Arc<Mpv>, params: &mut [sys::mpv_render_param], wake: Wake) -> Result<Self> {
         let mut raw = ptr::null_mut();
         mpv_result(unsafe {
             sys::mpv_render_context_create(&mut raw, local(&mpv).ctx.as_ptr(), params.as_mut_ptr())
         })
         .context("initialize libmpv render API")?;
-        let (sender, receiver) = mpsc::channel(1);
         let mut render = Self {
             raw: NonNull::new(raw).context("libmpv did not return a render context")?,
             _mpv: mpv,
-            updates: Box::new(sender),
+            updates: Box::new(wake),
         };
         unsafe {
             sys::mpv_render_context_set_update_callback(
@@ -49,7 +65,7 @@ impl RenderContext {
                 ptr::from_mut(render.updates.as_mut()).cast(),
             );
         }
-        Ok((render, receiver))
+        Ok(render)
     }
 
     pub fn updated(&self) -> bool {
@@ -105,9 +121,17 @@ impl Drop for RenderContext {
 }
 
 unsafe extern "C" fn wake_render(userdata: *mut c_void) {
-    // libmpv may call back on any thread. One queued wake is enough.
-    let sender = unsafe { &*userdata.cast::<Sender<()>>() };
-    let _ = sender.try_send(());
+    // SAFETY: the boxed target stays alive until the callback is unregistered
+    // and libmpv has freed the context. Neither path waits for the consumer.
+    match unsafe { &*userdata.cast::<Wake>() } {
+        Wake::Local(sender) => {
+            let _ = sender.try_send(());
+        }
+        // A Windows auto-reset event already coalesces notifications. Signal
+        // it directly rather than scheduling a forwarding thread per frame.
+        #[cfg(windows)]
+        Wake::Worker(signal) => signal.wake(),
+    }
 }
 
 fn render_param<T>(type_: sys::mpv_render_param_type, data: &mut T) -> sys::mpv_render_param {

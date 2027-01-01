@@ -5,6 +5,8 @@ mod restart;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) use restart::ResumePlayback;
 mod capture;
+mod key_seek;
+use key_seek::KeySeek;
 mod media;
 mod preferences;
 #[cfg(test)]
@@ -104,7 +106,36 @@ fn named_item(media: &Media) -> NamedItem {
 }
 
 #[cfg(windows)]
+#[derive(Clone, PartialEq)]
+struct StartupSettings {
+    speed: f64,
+    muted: bool,
+    volume: f64,
+    fill: bool,
+    picture: super::picture::Picture,
+    subtitles: SubtitleStyle,
+}
+
+#[cfg(windows)]
+impl StartupSettings {
+    fn apply(&self, mpv: &Mpv) -> Result<()> {
+        mpv.set_property("speed", self.speed)?;
+        if let Err(err) = self.picture.apply_changes(mpv, Default::default()) {
+            eprintln!("Restore video adjustments: {err}");
+        }
+        mpv.set_property("mute", self.muted)?;
+        if self.subtitles != SubtitleStyle::default() {
+            self.subtitles.apply(mpv)?;
+        }
+        mpv.set_property("panscan", if self.fill { 1.0 } else { 0.0 })?;
+        mpv.set_property("volume", self.volume)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 pub(super) struct StartupFile {
+    settings: StartupSettings,
     media: Media,
     hwdec: &'static str,
     generation: u64,
@@ -118,12 +149,35 @@ impl StartupFile {
         if !mpv.isolated() || !crate::media_paths::local_disk_path(path) || !path.is_file() {
             return Ok(false);
         }
-        // Only the isolated decoder starts early. The regular first-frame
-        // handoff still owns the clock, volume, and presentation.
+        // Configure before loadfile. Synchronous changes during decoder setup
+        // can block the same pipe that carries the first render request.
         mpv.set_property("pause", true)?;
         mpv.set_property("hwdec", self.hwdec)?;
+        self.settings.apply(mpv)?;
         backend::loadfile(mpv, &self.media, self.resume)?;
+        openplayer_renderer::Cadence::mark_startup("preload_sent");
         Ok(true)
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct Replacement {
+    events: backend::PlaybackEvents,
+    deadline: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl Replacement {
+    fn waiting(&self, now: Instant) -> bool {
+        // EndFile and an old redraw may still refer to the outgoing file.
+        // StartFile resets any earlier restart in the accumulated batch.
+        self.deadline.is_some_and(|limit| now < limit)
+            && match &self.events.load {
+                None => true,
+                Some(Ok(())) => !self.events.restarted,
+                Some(Err(_)) => false,
+            }
     }
 }
 
@@ -131,10 +185,13 @@ pub(super) struct Controller {
     mpv: Option<Arc<Mpv>>,
     #[cfg(windows)]
     preloaded: Option<std::sync::Weak<Mpv>>,
+    #[cfg(windows)]
+    replacement: Option<Replacement>,
     #[cfg(unix)]
     rotation: backend::SoftwareRotation,
     pending_resume: Option<f64>,
     first_frame_deadline: Option<Instant>,
+    key_seek: Option<KeySeek>,
     resume_paused: bool,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     file_loops: Option<i64>,
@@ -157,6 +214,8 @@ pub(super) struct Controller {
     plugin_data: BTreeMap<String, String>,
     plugin_enablement: BTreeMap<String, bool>,
     plugin_playback_controls: BTreeMap<String, bool>,
+    // Visibility overrides relative to each control's default. The legacy
+    // key hides standard controls and opts in to optional ones like shuffle.
     hidden_native_playback_controls:
         std::collections::BTreeSet<super::toolbar::NativePlaybackControl>,
     capture: capture::Capture,
@@ -170,7 +229,7 @@ pub(super) struct Controller {
     #[cfg(windows)]
     compute_gpus: ComputeGpuPreferences,
     favorite_directories: Vec<PathBuf>,
-    favorite_media: Vec<PathBuf>,
+    favorite_media: media::Favorites,
     media_browser_options: BrowserOptions,
     last_media_directory: Option<PathBuf>,
     playback: PlaybackSettings,
@@ -195,10 +254,13 @@ impl Controller {
             mpv: None,
             #[cfg(windows)]
             preloaded: None,
+            #[cfg(windows)]
+            replacement: None,
             #[cfg(unix)]
             rotation: Default::default(),
             pending_resume: None,
             first_frame_deadline: None,
+            key_seek: None,
             resume_paused: false,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             file_loops: None,
@@ -233,7 +295,7 @@ impl Controller {
             #[cfg(windows)]
             compute_gpus: ComputeGpuPreferences::default(),
             favorite_directories: Vec::new(),
-            favorite_media: Vec::new(),
+            favorite_media: media::Favorites::default(),
             media_browser_options: BrowserOptions::default(),
             last_media_directory: None,
             playback: PlaybackSettings::default(),
@@ -266,6 +328,18 @@ impl Controller {
     }
 
     #[cfg(windows)]
+    fn startup_settings(&self) -> StartupSettings {
+        StartupSettings {
+            speed: self.playback.playback_speed,
+            muted: self.ui.muted,
+            volume: self.playback.volume,
+            fill: self.playback.video_fill,
+            picture: self.picture,
+            subtitles: self.subtitle_style.clone(),
+        }
+    }
+
+    #[cfg(windows)]
     pub(super) fn startup_file(&self, paths: &[PathBuf]) -> Option<StartupFile> {
         let [path] = paths else { return None };
         crate::media_paths::disk_letter(path)?;
@@ -276,9 +350,14 @@ impl Controller {
         let resume = if self.ui.incognito {
             0.
         } else {
-            HistoryWriter::cached_resume_position(&self.history, &source)?
+            HistoryWriter::cached_resume_position(&self.history, &source).or_else(|| {
+                // When the visible history is full, keep startup in parallel
+                // with the UI. accept_preload checks the final position again.
+                PlaybackStore::probe_resume(&self.store_path, &source)
+            })?
         };
         Some(StartupFile {
+            settings: self.startup_settings(),
             media: Media::local(source),
             hwdec: self.hardware_decode(),
             generation: self.media_generation.wrapping_add(1),
@@ -289,6 +368,7 @@ impl Controller {
     #[cfg(windows)]
     pub(super) fn accept_preload(&mut self, file: &StartupFile, mpv: &Arc<Mpv>) -> bool {
         if file.generation != self.media_generation
+            || file.settings != self.startup_settings()
             || file.hwdec != self.hardware_decode()
             || self.pending_resume != Some(file.resume)
             || self.current.as_ref() != Some(&file.media)
@@ -304,11 +384,41 @@ impl Controller {
     #[cfg(windows)]
     pub(super) fn prepare_first_frame(&mut self, mpv: &Mpv) -> Result<()> {
         if self.current.as_ref().is_some_and(|item| !item.network) {
-            mpv.set_property("pause", true)?;
+            // The validated preload already paused this exact core before
+            // loadfile. A second synchronous IPC can queue behind decoder init
+            // and stop the UI from attaching its presentation surface.
+            if !self
+                .preloaded
+                .as_ref()
+                .is_some_and(|ready| std::ptr::eq(ready.as_ptr(), mpv))
+            {
+                mpv.set_property("pause", true)?;
+            }
             self.first_frame_deadline =
                 (!self.resume_paused).then(|| Instant::now() + Duration::from_millis(550));
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn starting_file(&self) -> Option<&Path> {
+        self.first_frame_deadline?;
+        Some(Path::new(&self.current.as_ref()?.source))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn replacing_playing_file(&self) -> Option<&Path> {
+        self.replacement.as_ref()?;
+        Some(Path::new(&self.current.as_ref()?.source))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn defer_replacement_queries(&mut self) {
+        if let Some(pending) = self.replacement.as_mut() {
+            pending
+                .deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
+        }
     }
 
     fn release_first_frame(&mut self) -> Result<()> {
@@ -338,47 +448,40 @@ impl Controller {
             mpv.isolated() != media.network,
             "wrong media process for this source"
         );
-        mpv.set_property("speed", self.playback.playback_speed)?;
         #[cfg(windows)]
         let preloaded = self
             .preloaded
             .take()
             .is_some_and(|ready| ready.ptr_eq(&Arc::downgrade(&mpv)));
-        #[cfg(unix)]
-        let preloaded = false;
+        #[cfg(windows)]
         if !preloaded {
             mpv.set_property("hwdec", self.hardware_decode())?;
+            self.startup_settings().apply(&mpv)?;
+            backend::loadfile(&mpv, media, resume)?;
         }
-        // Linux cores already default to fast conversion. Only the precision
-        // override needs an extra worker round trip before the first frame.
-        #[cfg(target_os = "linux")]
-        if self.ui.high_precision_color
-            && let Err(error) = mpv.set_property("sws-fast", false)
+        #[cfg(unix)]
         {
-            eprintln!("Could not enable high-precision color conversion: {error}");
-        }
-        #[cfg(windows)]
-        if let Err(err) = self.picture.apply_changes(&mpv, Default::default()) {
-            eprintln!("Restore video adjustments: {err}");
-        }
-        mpv.set_property("mute", self.ui.muted)?;
-        if self.subtitle_style != SubtitleStyle::default() {
-            self.subtitle_style.apply(&mpv)?;
-        }
-        self.apply_video_layout(&mpv)?;
-        if preloaded {
-            mpv.set_property("volume", self.playback.volume)?;
-        } else {
+            mpv.set_property("speed", self.playback.playback_speed)?;
+            mpv.set_property("hwdec", self.hardware_decode())?;
+            // Linux cores already default to fast conversion. Only the precision
+            // override needs an extra worker round trip before the first frame.
+            #[cfg(target_os = "linux")]
+            if self.ui.high_precision_color
+                && let Err(error) = mpv.set_property("sws-fast", false)
+            {
+                eprintln!("Could not enable high-precision color conversion: {error}");
+            }
+            mpv.set_property("mute", self.ui.muted)?;
+            if self.subtitle_style != SubtitleStyle::default() {
+                self.subtitle_style.apply(&mpv)?;
+            }
+            self.apply_video_layout(&mpv)?;
             // A paused session handed over after changing media permissions
             // must stay silent even before the first FileLoaded event.
-            #[cfg(unix)]
             if self.resume_paused {
                 mpv.set_property("pause", true)?;
             }
             self.load_file(&mpv, media, resume)?;
-        }
-        #[cfg(unix)]
-        {
             self.rotation = Default::default();
         }
         self.mpv = Some(mpv);
@@ -463,6 +566,42 @@ impl Controller {
         self.private_session() || self.private_queue
     }
 
+    /// Internal sort input. Never expose sources (including signed stream
+    /// URLs) to a control client or a plugin.
+    pub(super) fn queue_entries(&self) -> &[Media] {
+        self.queue.entries()
+    }
+
+    pub(super) fn queue_revision(&self) -> u64 {
+        self.ui.queue_revision
+    }
+
+    pub(super) fn queue_ids(&self) -> &[u64] {
+        self.queue.ids()
+    }
+
+    pub(super) fn queue_history(&self) -> Arc<Vec<PlaybackHistoryEntry>> {
+        if self.control_blocked() {
+            Arc::default()
+        } else {
+            self.history.clone()
+        }
+    }
+
+    pub(super) fn queue_history_path(&self) -> Option<PathBuf> {
+        (!self.control_blocked() && self.history.len() >= crate::playback_store::HISTORY_LIST_LIMIT)
+            .then(|| self.store_path.clone())
+    }
+
+    pub(super) fn apply_permutation(&mut self, indices: &[usize]) -> Result<()> {
+        anyhow::ensure!(
+            self.queue.apply_permutation(indices),
+            "Invalid playlist order"
+        );
+        self.refresh_queue_items();
+        Ok(())
+    }
+
     pub(super) fn media_generation(&self) -> u64 {
         self.media_generation
     }
@@ -479,6 +618,15 @@ impl Controller {
     }
 
     pub(super) fn execute(&mut self, command: PlaybackCommand) -> Result<()> {
+        if matches!(
+            command,
+            PlaybackCommand::TogglePlayback
+                | PlaybackCommand::SetPaused(_)
+                | PlaybackCommand::FrameForward
+                | PlaybackCommand::FrameBackward
+        ) {
+            self.finish_key_seek()?;
+        }
         match command {
             PlaybackCommand::Open(paths) => self.open_paths(paths, false)?,
             PlaybackCommand::Append(paths) => self.open_paths(paths, true)?,
@@ -546,13 +694,14 @@ impl Controller {
             }
             PlaybackCommand::Restart => self.restart()?,
             PlaybackCommand::Previous | PlaybackCommand::Next => {
-                let index = if command == PlaybackCommand::Next {
+                let forward = command == PlaybackCommand::Next;
+                let index = if forward {
                     self.queue.next(self.repeat())
                 } else {
                     self.queue.previous(self.repeat())
                 };
                 if let Some(index) = index {
-                    self.open_index(index, true)?;
+                    self.open_step(index, forward, true)?;
                 }
             }
             PlaybackCommand::Select(index) => {
@@ -918,13 +1067,11 @@ impl Controller {
     }
 
     pub(super) fn favorite_media(&self) -> &[PathBuf] {
-        &self.favorite_media
+        self.favorite_media.paths()
     }
 
     pub(super) fn is_media_favorite(&self, path: &Path) -> bool {
-        self.favorite_media
-            .iter()
-            .any(|favorite| media::same_local_path(favorite, path))
+        self.favorite_media.contains(path)
     }
 
     pub(super) fn toggle_favorite_directory(&mut self, directory: PathBuf) {
@@ -942,7 +1089,7 @@ impl Controller {
             return;
         }
         let (favorites, key) = if is_media {
-            (&mut self.favorite_media, preferences::FAVORITE_MEDIA)
+            (self.favorite_media.paths_mut(), preferences::FAVORITE_MEDIA)
         } else {
             (
                 &mut self.favorite_directories,
@@ -981,19 +1128,27 @@ impl Controller {
 
     fn restore_settings(&mut self) -> Result<()> {
         self.restore_preferences();
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("preferences");
         self.version();
         self.load_local_labels();
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("history_begin");
         if self.store_path.is_file() {
-            let store = self.store()?;
+            let store = PlaybackStore::open_read(&self.store_path).map_err(anyhow::Error::msg)?;
             self.playback = store.settings().map_err(anyhow::Error::msg)?;
             self.set_history(store.list().map_err(anyhow::Error::msg)?);
             self.stream_history =
                 Arc::new(store.network_stream_history().map_err(anyhow::Error::msg)?);
         }
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("history_end");
         self.ui.volume = self.playback.volume / 100.;
         self.ui.speed = self.playback.playback_speed;
         self.ui.speed_label = format!("{}x", self.ui.speed);
         self.ui.loop_mode.clone_from(&self.playback.loop_mode);
+        self.ui.shuffle = self.playback.shuffle;
+        self.queue.set_shuffle(self.playback.shuffle);
         self.ui.video_fill = self.playback.video_fill;
         self.ui.time_display_frames = self.playback.time_display_mode == "frames";
         self.ui.software_decode = self.playback.hwdec_mode == "software";
@@ -1015,10 +1170,39 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(super) fn preferred_adapter(&self) -> Option<u32> {
+        super::video_devices::resolve(self.ui.playback_gpu.as_deref())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn preferred_renderer(&self) -> openplayer_renderer::win32::Backend {
+        use openplayer_renderer::win32::Backend;
+        match std::env::var("OPENPLAYER_WINDOWS_RENDERER").as_deref() {
+            Ok("vulkan") => Backend::Vulkan,
+            Ok("d3d11") => Backend::D3d11,
+            _ if self.ui.vulkan_renderer && super::video_devices::has_vulkan_renderer() => {
+                Backend::Vulkan
+            }
+            _ => Backend::D3d11,
+        }
+    }
+
     fn hardware_decode(&self) -> &'static str {
         if self.playback.hwdec_mode == "software" {
             "no"
         } else {
+            self.preferred_decoder()
+        }
+    }
+
+    fn preferred_decoder(&self) -> &'static str {
+        #[cfg(windows)]
+        {
+            backend::DecodePath::windows(self.ui.vulkan_video).hwdec()
+        }
+        #[cfg(not(windows))]
+        {
             backend::AUTO_HWDEC
         }
     }
@@ -1050,12 +1234,27 @@ impl Controller {
             self.refresh_playback(&mpv, now)?;
         }
         if self.settings_due.is_some_and(|due| now >= due) {
+            // Opening a file often changes only the last folder. Creating or
+            // committing redb here otherwise stalls the first few video frames.
+            self.preferences.persist_directory();
             self.flush_settings();
         }
         Ok(())
     }
 
     fn refresh_playback(&mut self, mpv: &Mpv, now: Instant) -> Result<()> {
+        #[cfg(windows)]
+        let events = if let Some(mut pending) = self.replacement.take() {
+            pending.events.poll(mpv);
+            if pending.waiting(now) {
+                self.replacement = Some(pending);
+                return Ok(());
+            }
+            pending.events
+        } else {
+            backend::poll_events(mpv)
+        };
+        #[cfg(not(windows))]
         let events = backend::poll_events(mpv);
         // The VO may be waiting for our next draw while the core seeks.
         // Don't synchronously read properties across that wait. The next
@@ -1105,6 +1304,8 @@ impl Controller {
                 self.resume_paused = false;
                 self.ui.loading = false;
                 self.ui.loaded = true;
+                #[cfg(windows)]
+                openplayer_renderer::Cadence::mark_startup("loaded_observed");
                 tracks_changed = true;
             }
             if self.ui.loaded {
@@ -1139,7 +1340,36 @@ impl Controller {
                     self.session.cancel_seek();
                     self.reanchor_timeline();
                 }
+                if !events.file_ended
+                    && !tracks_changed
+                    && self
+                        .key_seek
+                        .is_some_and(|s| s.defer_clock(now, events.restarted))
+                {
+                    return Ok(());
+                }
                 let sample = backend::clock(mpv, events.eof);
+                // A paused, long-GOP seek can take longer than the normal
+                // optimistic clock window. Keep polling until the real
+                // position is available, bounded for missing restart events.
+                if sample.paused
+                    && sample.seeking
+                    && !sample.eof
+                    && self.key_seek.is_some_and(|s| s.awaiting_position(now))
+                {
+                    return Ok(());
+                }
+                // Observe the backend before PlaybackSession substitutes the
+                // requested position for a stale sample.
+                if events.restarted
+                    && !sample.seeking
+                    && !sample.buffering
+                    && !sample.eof
+                    && let Some(position) = sample.position
+                    && let Some(seek) = &mut self.key_seek
+                {
+                    seek.observe_restart(position);
+                }
                 let clock = self.session.clock(sample, now);
                 self.ui.duration = clock.duration;
                 self.ui.position = clock.position.unwrap_or(self.ui.position);
@@ -1166,7 +1396,7 @@ impl Controller {
                     self.finish_episode();
                     match action {
                         EndAction::Restart => self.restart()?,
-                        EndAction::Advance(index) => self.open_index(index, false)?,
+                        EndAction::Advance(index) => self.open_step(index, true, false)?,
                         EndAction::Hold => {}
                     }
                 }
@@ -1201,7 +1431,7 @@ impl Controller {
         let repeat = match self.repeat() {
             Repeat::One => true,
             Repeat::All => self.queue.entries().len() == 1,
-            Repeat::Off => false,
+            Repeat::Through | Repeat::Off => false,
         };
         let enable =
             repeat && self.needs_local_worker() && !self.ui.audio_only && !self.recording();
@@ -1267,14 +1497,21 @@ impl Controller {
     }
 
     fn load(&mut self, media: Media, resume: bool) -> Result<()> {
-        self.persist_history();
-        let resume = if resume && !media.network && !self.ui.incognito {
+        // Read before enqueueing the outgoing file, avoiding a writer join on
+        // every uncached switch. Reopening the same file uses its new position.
+        let saved = (resume && !media.network && !self.ui.incognito).then(|| {
             self.history_writer
                 .resume_position(&self.history, &media.source)
-                .map_err(anyhow::Error::msg)?
-        } else {
-            0.
+        });
+        self.persist_history();
+        let resume = match saved {
+            Some(previous) => HistoryWriter::cached_resume_position(&self.history, &media.source)
+                .map_or(previous, Ok)
+                .map_err(anyhow::Error::msg)?,
+            None => 0.,
         };
+        #[cfg(windows)]
+        openplayer_renderer::Cadence::mark_startup("resume_ready");
         self.load_at(media, resume)
     }
 
@@ -1291,7 +1528,18 @@ impl Controller {
         if let Some(mpv) = compatible {
             self.load_file(mpv, &media, resume)?;
         }
+        // A fresh core has its own startup clock. On a paused or ended core,
+        // the next file can produce only a redraw until FileLoaded unpauses it.
+        #[cfg(windows)]
+        let replacing = !prepare
+            && !media.network
+            && ((self.ui.loaded && self.ui.advancing && !self.session.ended())
+                || self.replacement.is_some());
         self.clear_media();
+        #[cfg(windows)]
+        if replacing {
+            self.replacement = Some(Replacement::default());
+        }
         if prepare {
             self.pending_resume = Some(resume);
         }
@@ -1318,6 +1566,10 @@ impl Controller {
     }
 
     fn clear_media(&mut self) {
+        #[cfg(windows)]
+        {
+            self.replacement = None;
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             self.file_loops = None;
@@ -1352,6 +1604,7 @@ impl Controller {
     }
 
     fn reanchor_timeline(&mut self) {
+        self.key_seek = None;
         self.ui.timeline_generation = self.ui.timeline_generation.wrapping_add(1);
     }
 
@@ -1411,20 +1664,43 @@ impl Controller {
         Ok(())
     }
 
+    fn open_step(&mut self, index: usize, forward: bool, resume: bool) -> Result<()> {
+        let media = self.queue.entries()[index].clone();
+        self.load(media, resume)?;
+        if forward {
+            self.queue.advance(self.repeat());
+        } else {
+            self.queue.back(self.repeat());
+        }
+        debug_assert_eq!(self.queue.selected(), Some(index));
+        self.refresh_queue();
+        Ok(())
+    }
+
     fn repeat(&self) -> Repeat {
         match self.playback.loop_mode.as_str() {
             "one" => Repeat::One,
             "all" => Repeat::All,
+            "through" => Repeat::Through,
             _ => Repeat::Off,
         }
     }
 
     fn refresh_queue_items(&mut self) {
+        self.queue.set_shuffle(self.playback.shuffle);
         self.ui.queue = self.queue.entries().iter().map(named_item).collect();
+        self.ui.queue_ids = self.queue.ids().into();
         self.refresh_queue();
     }
 
     fn refresh_queue(&mut self) {
+        // Queue edits do not increment media_generation or reset the player.
+        // Only these transitions need new snapshot data, never frame polls.
+        self.ui.queue_revision = self.ui.queue_revision.wrapping_add(1);
+        let upcoming = self.queue.upcoming(self.repeat());
+        if self.ui.upcoming.as_ref() != upcoming {
+            self.ui.upcoming = upcoming.into();
+        }
         self.ui.queue_index = self.queue.selected();
         self.ui.queued_previous = self.queue.previous(self.repeat()).is_some();
         self.ui.queued_next = self.queue.next(self.repeat()).is_some();
@@ -1531,14 +1807,19 @@ impl Controller {
     }
 
     fn seek(&mut self, seconds: f64) -> Result<()> {
+        self.seek_to(seconds, key_seek::Mode::Exact).map(drop)
+    }
+
+    fn seek_to(&mut self, seconds: f64, mode: key_seek::Mode) -> Result<bool> {
         let Some(mpv) = self.mpv.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.ui.loaded
             || !seconds.is_finite()
-            || !mpv.get_property::<bool>("seekable").unwrap_or(false)
+            || (mode == key_seek::Mode::Exact
+                && !mpv.get_property::<bool>("seekable").unwrap_or(false))
         {
-            return Ok(());
+            return Ok(false);
         }
         let position = if self.ui.duration > 0. {
             seconds.clamp(0., self.ui.duration)
@@ -1546,10 +1827,21 @@ impl Controller {
             seconds.max(0.)
         };
         self.stop_capture_recording();
-        mpv.command("seek", &[&position.to_string(), "absolute+exact"])?;
-        self.session.seek_requested(position, Instant::now());
+        if mode != key_seek::Mode::Coalesce {
+            let flags = if mode == key_seek::Mode::Preview {
+                "absolute+keyframes"
+            } else {
+                "absolute+exact"
+            };
+            mpv.command("seek", &[&position.to_string(), flags])?;
+        }
+        let now = Instant::now();
+        self.session.seek_requested(position, now);
+        self.ui.position = position;
+        self.ui.sampled_at = Some(now);
+        self.ui.advancing = false;
         self.reanchor_timeline();
-        Ok(())
+        Ok(true)
     }
 
     fn restart(&mut self) -> Result<()> {
@@ -1636,12 +1928,15 @@ impl Controller {
     }
 
     fn flush_settings(&mut self) {
-        if let Err(error) = self.preferences.flush() {
+        if !self.preferences.pending.is_empty()
+            && let Err(error) = self.preferences.flush()
+        {
             eprintln!("OpenPlayer preferences: {error:#}");
         }
         let update = std::mem::take(&mut self.pending_settings);
         if (update.volume.is_some()
             || update.loop_mode.is_some()
+            || update.shuffle.is_some()
             || update.hwdec_mode.is_some()
             || update.playback_speed.is_some()
             || update.video_fill.is_some()
@@ -1676,6 +1971,7 @@ impl Drop for Controller {
         }
         self.persist_history();
         self.history_writer.flush();
+        self.preferences.finish_directory();
         self.flush_settings();
     }
 }

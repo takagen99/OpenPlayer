@@ -1,4 +1,6 @@
 //! mpv operations on the desktop-owned playback handle. No window or storage state.
+mod decode;
+pub use decode::{AUTO_HWDEC, DecodePath};
 use libmpv2::events::Event;
 mod overlay;
 pub use overlay::measure_overlay;
@@ -19,12 +21,19 @@ pub fn local(mpv: &Mpv) -> &libmpv2::Mpv {
 use libmpv2_sys::mpv_end_file_reason_MPV_END_FILE_REASON_EOF;
 use openplayer_media::{ClockSample, Media, Track};
 
-#[cfg(windows)]
-pub const AUTO_HWDEC: &str = "auto-safe";
-#[cfg(unix)]
-pub const AUTO_HWDEC: &str = "auto-copy";
-
 pub const LOCAL_RECORDING_PREROLL: &str = "4MiB";
+
+/// Builds without Lua omit these two built-ins entirely. Continue to
+/// require every other isolation option and propagate other failures.
+pub fn disable_builtin_scripts(init: &libmpv2::MpvInitializer) -> libmpv2::Result<()> {
+    for option in ["osc", "ytdl"] {
+        match init.set_option(option, "no") {
+            Ok(()) | Err(libmpv2::Error::Raw(libmpv2::mpv_error::OptionNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
 
 // FFmpeg 8 added missing frame markers to VC-1 packets before NVDEC submission
 // (FFmpeg/FFmpeg@00c50a29abdd). Older NVDEC can return corrupt frames as success,
@@ -106,12 +115,21 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
             // In a sandbox only the PulseAudio-compatible endpoint is mounted.
             // Skip probing the desktop's private PipeWire configuration first.
             let _ = init.set_option("ao", "pulse,");
+            // PipeWire already supplies a presentation clock. Reconstructing
+            // it from PulseAudio byte counters causes periodic video stalls.
+            // Keep mpv's workaround for native and unidentified Pulse servers.
+            if std::env::var("OPENPLAYER_PIPEWIRE_PULSE").as_deref() == Ok("1") {
+                let _ = init.set_option("pulse-latency-hacks", false);
+            }
         }
         if confined {
+            // Keep the local recording preroll bounded. Unused forward cache
+            // would otherwise become additional history during normal playback.
+            // Preserve mpv's forward read-ahead and the recording cache override.
+            let _ = init.set_option("demuxer-donate-buffer", "no");
             for option in [
                 "config",
                 "load-scripts",
-                "ytdl",
                 "autoload-files",
                 "sub-auto",
                 "audio-file-auto",
@@ -122,12 +140,18 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
             }
         }
         init.set_option("vo", "libmpv")?;
-        // Unix playback uses the software renderer. Both Windows start-up
-        // paths use D3D11, including the fallback without a fixed interop.
+        // Unix presentation applies the video rotation after rendering.
         #[cfg(unix)]
         init.set_option("video-rotate", "no")?;
         if let Some(backend) = interop {
             let _ = init.set_option("gpu-hwdec-interop", backend);
+            // One current and one queued libmpv frame plus three in flight.
+            // D3D11 effects consume a rendered texture, never an AVFrame.
+            // This is headroom above the codec's own reference requirements.
+            #[cfg(windows)]
+            if confined && backend == "d3d11va" {
+                let _ = init.set_option("hwdec-extra-frames", 5_i64);
+            }
             // With config disabled, ~~cache may have no absolute expansion.
             // Only compiled GPU programs live here. Missing or read-only cache
             // directories must never prevent playback.
@@ -156,7 +180,7 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
         init.set_option("hwdec", "no")?;
         init.set_option("keep-open", true)?;
         init.set_option("input-default-bindings", false)?;
-        init.set_option("osc", false)?;
+        disable_builtin_scripts(&init)?;
         Ok(())
     })?;
     #[cfg(target_os = "linux")]
@@ -172,20 +196,19 @@ fn primary(interop: Option<&str>, confined: bool) -> libmpv2::Result<Mpv> {
 /// direct decoding once its dedicated D3D11 render context is available.
 pub fn create_viewport(network: bool) -> libmpv2::Result<Mpv> {
     let mpv = Mpv::with_initializer(|init| {
+        disable_builtin_scripts(&init)?;
         for (key, value) in [
             ("vo", "libmpv"),
             ("config", "no"),
             ("terminal", "no"),
-            ("osc", "no"),
             ("load-scripts", "no"),
-            ("ytdl", "no"),
             ("autoload-files", "no"),
             // HLS must be able to fetch media segments. Network inputs keep
             // libmpv's safe origin rules and the protocol restriction below.
             ("access-references", if network { "yes" } else { "no" }),
             ("audio-display", "no"),
             ("sid", "no"),
-            ("hwdec", "auto-copy"),
+            ("hwdec", DecodePath::Copy.hwdec()),
             ("vd-lavc-threads", "2"),
             ("mute", "yes"),
             ("network-timeout", "8"),
@@ -395,6 +418,16 @@ pub struct PlaybackEvents {
 }
 
 impl PlaybackEvents {
+    /// Append a bounded batch without discarding a load awaiting playback restart.
+    pub fn poll(&mut self, mpv: &Mpv) {
+        for _ in 0..48 {
+            let Some(event) = mpv.wait_event(0.) else {
+                break;
+            };
+            self.push(event);
+        }
+    }
+
     fn push(&mut self, event: libmpv2::Result<Event<'_>>) {
         match event {
             Ok(Event::StartFile) => {
@@ -425,13 +458,43 @@ impl PlaybackEvents {
 
 pub fn poll_events(mpv: &Mpv) -> PlaybackEvents {
     let mut batch = PlaybackEvents::default();
-    for _ in 0..48 {
-        let Some(event) = mpv.wait_event(0.) else {
-            break;
-        };
-        batch.push(event);
-    }
+    batch.poll(mpv);
     batch
+}
+
+/// The active track and clock for a live caption tick. A seek suppresses the
+/// sample so a temporary missing track cannot restart the caption session.
+#[cfg_attr(
+    any(windows, target_os = "linux", target_os = "macos"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[derive(Debug, PartialEq)]
+pub struct CaptionSample {
+    pub position: Option<f64>,
+    pub track: i64,
+}
+
+fn read_caption_sample(mpv: &libmpv2::Mpv, speech: bool) -> Option<CaptionSample> {
+    if mpv.get_property::<bool>("seeking").unwrap_or(false) {
+        return None;
+    }
+    Some(CaptionSample {
+        position: mpv
+            .get_property::<f64>("time-pos")
+            .ok()
+            .filter(|v| v.is_finite()),
+        track: mpv
+            .get_property::<i64>(if speech { "aid" } else { "sid" })
+            .unwrap_or(0),
+    })
+}
+
+pub fn caption_sample(mpv: &Mpv, speech: bool) -> Option<CaptionSample> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if mpv.isolated() {
+        return mpv.remote_caption_sample(speech);
+    }
+    read_caption_sample(local(mpv), speech)
 }
 
 pub fn clock(mpv: &Mpv, ended: bool) -> ClockSample {
