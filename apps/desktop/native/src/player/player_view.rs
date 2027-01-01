@@ -32,6 +32,7 @@ pub(super) use quick_open::browser_cache_bytes;
 mod restart;
 mod search_box;
 mod settings_window;
+mod sorting;
 mod timeline;
 mod update_flow;
 mod volume;
@@ -105,9 +106,16 @@ const AUDIO_BAR_HEIGHTS: [f32; 12] = [24., 42., 31., 54., 72., 58., 79., 48., 32
 
 pub(super) use fields::EditTarget;
 
+struct ExternalDrag {
+    paths: ExternalPaths,
+    package_count: usize,
+}
+
 pub(super) struct PlayerView {
     monitor: bool,
     decode_stats: Option<monitor::DecodeStats>,
+    #[cfg(windows)]
+    memory_monitor: Option<monitor::MemoryMonitor>,
     renderer: Option<VideoRenderer>,
     #[cfg(windows)]
     retry_paint: Option<Task<()>>,
@@ -121,7 +129,10 @@ pub(super) struct PlayerView {
     #[cfg(windows)]
     reveal_on_frame: bool,
     pending_files: Option<opening::PendingFiles>,
+    pub(super) queue_sort: super::queue_sort::Sorting,
     video_adapter: Option<u32>,
+    #[cfg(windows)]
+    pub(super) video_devices: Vec<super::video_devices::Adapter>,
     pub(super) controller: Controller,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     access_restart: restart::Restart,
@@ -130,7 +141,7 @@ pub(super) struct PlayerView {
     pub(super) control: control::Control,
     plans: control::plans::Plans,
     plugins: plugins::PluginPanel,
-    package_drag: Option<Vec<std::path::PathBuf>>,
+    external_drag: Option<ExternalDrag>,
     mini: mini_player::MiniPlayer,
     #[cfg(windows)]
     pub(super) plugin_settings_scroll: gpui::ScrollHandle,
@@ -148,7 +159,6 @@ pub(super) struct PlayerView {
     pending_layout: Option<Task<()>>,
     #[cfg(unix)]
     suppress_layout: Instant,
-    #[cfg(unix)]
     last_window_size: gpui::Size<Pixels>,
     #[cfg(unix)]
     expected_window_size: Option<gpui::Size<Pixels>>,
@@ -185,6 +195,8 @@ pub(super) struct PlayerView {
     volume_control: VolumeControl,
     reduced_motion: bool,
     sample_task: Option<Task<()>>,
+    key_seek_timer: Option<Task<()>>,
+    held_seek_key: Option<String>,
     sample_until: Instant,
     transport_tick: Option<Task<()>>,
     idle_task: Option<Task<()>>,
@@ -215,7 +227,7 @@ pub(super) struct PlayerView {
     guest_frames: std::collections::BTreeMap<u32, std::sync::Arc<gpui::RenderImage>>,
     video_error: Option<String>,
     fields: fields::PlayerFields,
-    pub(super) show_history: bool,
+    pub(super) playlist_ui: super::panels::PlaylistUi,
     pub(super) update_status: UpdateStatus,
     pub(super) major_upgrade: Option<crate::updater::Update>,
     update_smoke: Option<UpdateSmoke>,
@@ -331,8 +343,8 @@ impl PlayerView {
                 if window.is_window_active() && Instant::now() > view.suppress_layout {
                     view.layout_changed.set(true);
                 }
-                view.last_window_size = current;
             }
+            view.last_window_size = window.viewport_size();
             #[cfg(windows)]
             {
                 if let Some(renderer) = &mut view.renderer {
@@ -360,6 +372,8 @@ impl PlayerView {
         let mut view = Self {
             monitor: false,
             decode_stats: None,
+            #[cfg(windows)]
+            memory_monitor: None,
             renderer: None,
             #[cfg(windows)]
             retry_paint: None,
@@ -373,14 +387,17 @@ impl PlayerView {
             #[cfg(windows)]
             reveal_on_frame: false,
             pending_files: None,
+            queue_sort: Default::default(),
             video_adapter,
+            #[cfg(windows)]
+            video_devices: Vec::new(),
             plans: control::plans::Plans::new(&controller.control_profile(), cx),
             control: control::Control::load(controller.control_profile(), mcp_request),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             access_restart: Default::default(),
             controller,
             plugins: plugins::PluginPanel::default(),
-            package_drag: None,
+            external_drag: None,
             mini: Default::default(),
             #[cfg(windows)]
             plugin_settings_scroll: gpui::ScrollHandle::new(),
@@ -400,7 +417,6 @@ impl PlayerView {
             pending_layout: None,
             #[cfg(unix)]
             suppress_layout: Instant::now() + Duration::from_millis(500),
-            #[cfg(unix)]
             last_window_size: window.viewport_size(),
             #[cfg(unix)]
             expected_window_size: None,
@@ -433,6 +449,8 @@ impl PlayerView {
             #[cfg(unix)]
             reduced_motion: cx.reduce_motion(),
             sample_task: None,
+            key_seek_timer: None,
+            held_seek_key: None,
             sample_until: now + SETTLE_TIME,
             transport_tick: None,
             idle_task: None,
@@ -464,7 +482,7 @@ impl PlayerView {
             guest_surfaces: Default::default(),
             guest_frames: Default::default(),
             video_error: None,
-            show_history: false,
+            playlist_ui: Default::default(),
             update_status: UpdateStatus::default(),
             major_upgrade: None,
             update_smoke,
@@ -511,6 +529,7 @@ impl PlayerView {
     #[cfg(windows)]
     fn reveal_launch(&mut self, window: &mut Window) {
         if std::mem::take(&mut self.reveal_on_frame) {
+            openplayer_renderer::Cadence::mark_startup("reveal_requested");
             if self.renderer.as_ref().is_some_and(|r| r.submitted_video) {
                 super::window_corners::reveal_video(window);
             } else {
@@ -554,6 +573,8 @@ impl PlayerView {
                 super::video::PreparedVideo::start(
                     self.video_adapter,
                     self.controller.needs_local_worker(),
+                    #[cfg(windows)]
+                    self.controller.preferred_renderer(),
                 )
             });
             use tokio::sync::oneshot::error::TryRecvError;
@@ -566,28 +587,39 @@ impl PlayerView {
                         let ready = work.await.ok();
                         let _ = player.update(cx, |view, window, cx| {
                             view.preparing_video = None;
-                            // finish checks a paused startup file against the latest
-                            // request. Never resurrect a stopped or superseded item.
                             if view.controller.awaiting_playback_core() {
-                                let core = super::video::PreparedVideo::finish(
-                                    ready,
-                                    view.video_adapter,
-                                    &mut view.controller,
-                                );
-                                view.install_core(core, window, cx);
+                                view.finish_preparation(ready, window, cx);
                             }
                         });
                     }));
                     return;
                 }
             };
-            let core = super::video::PreparedVideo::finish(
-                result,
-                self.video_adapter,
-                &mut self.controller,
-            );
-            self.install_core(core, window, cx);
+            self.finish_preparation(result, window, cx);
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn finish_preparation(
+        &mut self,
+        #[cfg(windows)] result: Option<anyhow::Result<super::video::PreparedVideo>>,
+        #[cfg(unix)] result: Option<super::video::PreparedVideo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A different file or settings superseded the paused preload. Start
+        // another background preparation without speculation. Only genuine
+        // device failures need the compatibility retry on the window thread.
+        #[cfg(windows)]
+        if let Some(Ok(ready)) = &result
+            && !ready.accept(&mut self.controller)
+        {
+            self.sync_playback_core(window, cx);
+            return;
+        }
+        let core =
+            super::video::PreparedVideo::finish(result, self.video_adapter, &mut self.controller);
+        self.install_core(core, window, cx);
     }
 
     fn install_core(
@@ -602,12 +634,20 @@ impl PlayerView {
     ) {
         let prepared = core.and_then(|(mpv, mut renderer, updates)| {
             #[cfg(windows)]
+            openplayer_renderer::Cadence::mark_startup("install_begin");
+            #[cfg(windows)]
             self.controller.prepare_first_frame(&mpv)?;
+            #[cfg(windows)]
+            openplayer_renderer::Cadence::mark_startup("clock_held");
             renderer.attach(window)?;
+            #[cfg(windows)]
+            openplayer_renderer::Cadence::mark_startup("surface_ready");
             if let Err(error) = self.controller.attach_playback_core(mpv) {
                 renderer.detach(window);
                 return Err(error);
             }
+            #[cfg(windows)]
+            openplayer_renderer::Cadence::mark_startup("attached");
             Ok((renderer, updates))
         });
         match prepared {
@@ -624,10 +664,28 @@ impl PlayerView {
             }
             Err(error) => self.controller.playback_core_failed(error),
         }
+        #[cfg(windows)]
+        if self.waiting_for_picture() {
+            self.schedule_samples(cx);
+            return;
+        }
         self.controller.poll();
         let state = self.controller.snapshot();
         self.apply(state, cx, true);
         self.schedule_samples(cx);
+    }
+
+    #[cfg(windows)]
+    fn waiting_for_picture(&self) -> bool {
+        // Only defer the immediate property snapshot. The regular sample
+        // timer still handles errors, audio-only streams and slow inputs.
+        self.controller
+            .starting_file()
+            .is_some_and(quick_open::previews::is_video_file)
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| !renderer.startup_ready())
     }
 
     // A GPUI paint is not guaranteed while another app has focus. Service
@@ -636,6 +694,28 @@ impl PlayerView {
         #[cfg(all(test, windows))]
         self.video_updates
             .record(_window.window_handle() == self.window_handle);
+        #[cfg(windows)]
+        if self.waiting_for_picture() {
+            return;
+        }
+        // When a loaded core changes files, mpv can queue multiple redraws
+        // during VO teardown and reconfiguration. Synchronous path or track
+        // queries share the render pipe and would stall that VO for 200 ms
+        // apiece. Service the surface first; the transport timer polls metadata.
+        #[cfg(windows)]
+        if self.controller.replacing_playing_file().is_some()
+            && self.video_error.is_none()
+            && let Some(renderer) = &mut self.renderer
+            && renderer.submitted_video
+            && renderer.plain_video()
+            && !renderer.preview_hidden()
+            && _window.visibility().is_visible()
+        {
+            if let Err(error) = renderer.draw(_window) {
+                self.video_error = Some(error.to_string());
+            }
+            return;
+        }
         // Loading can complete well before the next transport sample.
         if self.ui.loading {
             self.controller.poll();
@@ -647,12 +727,29 @@ impl PlayerView {
         if self.controller.subtitle_style().needs_overlay() || self.subtitle_output().is_some() {
             self.sync_text_track();
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let plain_frame = self.ui.loaded
             && !self.ui.audio_only
             && !self.controller.subtitle_style().needs_overlay()
             && !self.guest_blocks_player()
             && self.subtitle_output().is_none();
+        // Updating the contents of an already painted dynamic texture lets
+        // GPUI present the retained scene. Layout changes, overlays and the
+        // first frame still need a normal render.
+        #[cfg(target_os = "linux")]
+        if plain_frame
+            && !self.ui.loading
+            && self.video_error.is_none()
+            && _window.visibility().is_visible()
+            && let Some(renderer) = self.renderer.as_mut()
+            && renderer.can_refresh_texture(_window)
+        {
+            match renderer.draw(_window) {
+                Ok(()) if renderer.can_refresh_texture(_window) => return,
+                Ok(()) => {}
+                Err(err) => self.video_error = Some(err.to_string()),
+            }
+        }
         #[cfg(windows)]
         if self.video_error.is_none()
             && let Some(renderer) = self.renderer.as_mut()
@@ -764,6 +861,21 @@ impl PlayerView {
             self.dismiss_filmstrip(cx);
         }
         self.cancel_stale_files(state.incognito != self.ui.incognito);
+        #[cfg(windows)]
+        if state.settings.is_some() && self.ui.settings.is_none() {
+            self.discover_video_devices(cx);
+        }
+        if !state.playlist
+            || state.incognito != self.ui.incognito
+            || state.context.is_some()
+            || self.ui.queue_revision != state.queue_revision
+        {
+            self.playlist_ui.close_popup();
+        }
+        self.queue_sort.invalidate(
+            self.controller.queue_revision(),
+            state.incognito != self.ui.incognito,
+        );
         if state.settings.as_deref() == Some("ai") && self.ui.settings != state.settings {
             self.update_clients("inspect", None, cx);
         }
@@ -850,7 +962,7 @@ impl PlayerView {
             }
         }
         let aspect_changed = self.ui.video_aspect_ratio != state.video_aspect_ratio;
-        let refresh_monitor = self.update_monitor(&state, transition);
+        let refresh_monitor = self.update_monitor(&state);
         self.playback_clock.update(&state);
         let view_events = self.guest_events(&state);
         if self.ui.incognito != state.incognito
@@ -1033,27 +1145,55 @@ impl PlayerView {
         cx.notify();
     }
 
+    fn poll_transport(&mut self) {
+        #[cfg(windows)]
+        if self
+            .controller
+            .replacing_playing_file()
+            .is_some_and(quick_open::previews::is_video_file)
+            && self.video_error.is_none()
+            && let Some(renderer) = &self.renderer
+            && renderer.submitted_video
+            && renderer.plain_video()
+            && !renderer.preview_hidden()
+        {
+            self.controller.defer_replacement_queries();
+        }
+        self.controller.poll();
+    }
+
     fn schedule_samples(&mut self, cx: &Context<Self>) {
         if self.sample_task.is_some() {
             return;
         }
+        let mut first_delay = self.controller.first_key_sample();
         let executor = cx.background_executor().clone();
         self.sample_task = Some(cx.spawn(async move |view, cx| {
             loop {
                 let sampled = Instant::now();
-                executor.timer(SAMPLE_INTERVAL).await;
+                let delay = first_delay.take().unwrap_or(SAMPLE_INTERVAL);
+                executor.timer(delay).await;
                 let result = view.update(cx, |view, cx| {
-                    view.controller.poll();
+                    #[cfg(windows)]
+                    openplayer_renderer::Cadence::mark_startup("sample_begin");
+                    view.poll_transport();
+                    #[cfg(windows)]
+                    openplayer_renderer::Cadence::mark_startup("sample_polled");
                     let state = view.controller.snapshot();
                     view.apply(state, cx, false);
+                    #[cfg(windows)]
+                    openplayer_renderer::Cadence::mark_startup("sample_end");
                     openplayer_tasks::BACKGROUND.observe(
                         view.ui.advancing,
-                        sampled.elapsed().saturating_sub(SAMPLE_INTERVAL)
-                            > Duration::from_millis(32),
+                        sampled.elapsed().saturating_sub(delay) > Duration::from_millis(32),
                     );
                     let keep_sampling =
                         view.controller.needs_poll() || Instant::now() < view.sample_until;
                     if !keep_sampling {
+                        #[cfg(windows)]
+                        if let Some(renderer) = &view.renderer {
+                            renderer.idle();
+                        }
                         view.sample_task = None;
                     }
                     keep_sampling
@@ -1391,6 +1531,17 @@ impl PlayerView {
                 self.show_quick_open(mode, cx);
                 return;
             }
+            "togglePlaylist"
+                if self
+                    .ui
+                    .panel
+                    .is_some_and(|panel| panel.covers_playlist(self.last_window_size.width)) =>
+            {
+                // A small player temporarily hides the list behind the media
+                // controls. Return to it in one click, even after a resize.
+                self.controller.dispatch("closePanels", Value::Null);
+                self.controller.dispatch("togglePlaylist", Value::Null);
+            }
             "addSubtitle" => {
                 self.prompt_subtitle(cx);
                 return;
@@ -1416,7 +1567,7 @@ impl PlayerView {
     }
 
     pub(super) fn after_command(&mut self, cx: &mut Context<Self>) {
-        self.controller.poll();
+        self.poll_transport();
         let state = self.controller.snapshot();
         self.apply(state, cx, true);
         if self.ui.settings.as_deref() == Some("plugins") && self.plugins.needs_discovery() {
@@ -1840,7 +1991,10 @@ impl Render for PlayerView {
         let modal = body_modal
             || self.picker_open
             || self.package_review_open()
-            || self.package_drag.is_some();
+            || self
+                .external_drag
+                .as_ref()
+                .is_some_and(|d| d.package_count > 0);
         let empty_overflow = self.playback_overflow_open()
             && !self
                 .playback_toolbar_layout(window.viewport_size().width)
@@ -1962,7 +2116,7 @@ impl Render for PlayerView {
                             )
                         {
                             let _ = file_exit.update(cx, |view, cx| {
-                                if view.package_drag.take().is_some() {
+                                if view.external_drag.take().is_some() {
                                     cx.notify();
                                 }
                             });
@@ -2022,11 +2176,12 @@ impl Render for PlayerView {
                         input::track_leave_after_click(_window);
                         let _ = release_view.update(cx, |view, cx| {
                             // GPUI turns an external drop into a left mouse-up.
-                            // Intercept it before the modal or the video stage can consume it.
-                            if let Some(paths) = view.package_drag.take() {
+                            // A deferred layer may occlude the root hitbox, so
+                            // don't rely on a bubbling on_drop for external files.
+                            if let Some(drag) = view.external_drag.take() {
                                 if cx.stop_active_drag(_window) {
                                     cx.stop_propagation();
-                                    view.preview_plugin_files(paths, cx);
+                                    view.drop_paths(&drag.paths, _window, cx);
                                     return;
                                 }
                                 cx.notify();
@@ -2065,25 +2220,33 @@ impl Render for PlayerView {
             .text_color(palette.text)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keyboard))
+            .on_key_up(cx.listener(Self::release_seek_key))
             .on_drag_move(
                 cx.listener(|v, event: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
-                    if v.package_drag.is_none() {
-                        let paths = &event.drag(cx).0;
-                        if paths.iter().any(|p| super::plugin_open::is_package(p)) {
-                            v.package_drag = Some(paths.to_vec());
+                    if v.external_drag.is_none() {
+                        let paths = event.drag(cx);
+                        let package_count = paths
+                            .paths()
+                            .iter()
+                            .filter(|p| super::plugin_open::is_package(p))
+                            .count();
+                        v.external_drag = Some(ExternalDrag {
+                            paths: paths.clone(),
+                            package_count,
+                        });
+                        if package_count > 0 {
                             cx.notify();
                         }
                     }
                 }),
             )
-            .on_drop(cx.listener(Self::drop_paths))
             .child(pointer_activity);
         let mut overlay = div().absolute().inset_0();
         #[cfg(unix)]
         if mini.is_none()
             && let Some(frame) = self.renderer.as_ref().and_then(VideoRenderer::frame)
         {
-            overlay = overlay.child(gpui::img(frame).absolute().inset_0().size_full());
+            overlay = overlay.child(frame.element(true));
             #[cfg(target_os = "macos")]
             if window.scale_factor() == 1. && !window.is_fullscreen() {
                 overlay = overlay.child(super::unix_window::video_corners());
@@ -2102,7 +2265,13 @@ impl Render for PlayerView {
                 .child(self.stage(window, cx))
                 .children(self.service_caption(show_chrome));
         }
-        if self.monitor && !wall_open && !expanded {
+        let show_monitor = self.monitor && !wall_open && !expanded;
+        #[cfg(windows)]
+        self.monitor_memory(
+            show_monitor && f32::from(window.viewport_size().height) >= 280.,
+            cx,
+        );
+        if show_monitor {
             overlay = overlay.child(self.performance_monitor(window));
         }
 

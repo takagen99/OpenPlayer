@@ -11,11 +11,17 @@ param(
     [string]$Example,
     [string]$Interpolator,
     [switch]$DebugBuild,
+    [switch]$PackageProfile,
+    [string]$VulkanRuntime,
+    [ValidateSet("d3d11","vulkan")][string]$Renderer,
+    [int]$PlaybackGpu = -1,
     [securestring]$TranslationToken,
     [switch]$DownloadSpeech,
     [string]$SpeechArchive,
     [int]$SpeechGpu = -1,
     [switch]$Trace,
+    [switch]$RenderTimings,
+    [ValidateRange(0, 10)][int]$FullscreenCycles = 0,
     [switch]$CheckColorBars
 )
 
@@ -23,7 +29,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Run on Windows with the native effects runtimes.' }
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $mediaPath = (Resolve-Path -LiteralPath $Media).Path
-$needsRuntime = $Cases -notin @("interaction","text-fields","memory","audio-meter","audio-focus","audio-inactive","background","background-default","plugins","native","high-depth","picture250","presentation250","extensions","disclosure","studio","panel-open","panel-idle","workspace310")
+$needsRuntime = $Cases -notin @("interaction","media-drop","seek-monitor","seek-latency","text-fields","memory","audio-meter","audio-focus","audio-inactive","background","background-default","plugins","native","high-depth","picture250","presentation250","extensions","disclosure","studio","panel-open","panel-idle","workspace310")
 $studioEffects = $Cases -eq 'studio' -and $env:OPENPLAYER_TEST_SUBTITLE_LAYER
 $needsRuntime = $needsRuntime -or $studioEffects
 $provider = if ($Interpolator) {
@@ -40,6 +46,10 @@ $needsXe = $needsRuntime -and (!$Interpolator -or $provider -eq 'xefg' -or $Case
 $needsNr = $needsRuntime -and ($studioEffects -or $Cases -match '(^|,)(nr\d+|rapid|loop|providers)')
 $runtimePath = if ($needsXe -or $needsNr) { (Resolve-Path -LiteralPath $Runtimes).Path }
 $mpv = (Resolve-Path "$root/vendor/native/mpv/windows-x64").Path
+if ($VulkanRuntime) {
+    $mpv = & "$root/apps/desktop/scripts/resolve-windows-vulkan.ps1" -VulkanRuntime $VulkanRuntime
+    if (!$Renderer) { $Renderer = 'vulkan' }
+}
 $lab = (New-Item -ItemType Directory -Path "$root/target/xe-stack-bench" -Force).FullName
 $run = (New-Item -ItemType Directory -Path "$lab/$([guid]::NewGuid().ToString('N'))").FullName
 Write-Host "Isolated benchmark in $run"
@@ -130,11 +140,15 @@ try {
     $env:PATH = "$mpv;$env:PATH"
     $mode = @('--release')
     if ($DebugBuild) { $mode = @() } else { $env:RUSTFLAGS = '-Ctarget-feature=+crt-static' }
+    if ($PackageProfile) {
+        if ($DebugBuild) { throw 'Choose a debug or package profile, not both.' }
+        $mode += '--config', 'apps/desktop/scripts/windows-release.toml'
+    }
     $output = cargo test --locked @mode -p openplayer-desktop --lib --no-run --message-format=json
     if ($LASTEXITCODE) { throw "Build failed. $output" }
     $binary = $output | ForEach-Object { ($_ | ConvertFrom-Json).executable } |
         Where-Object { $_ } | Select-Object -Last 1
-    $app = "$run/probe.exe"
+    $app = "$run/openplayer-effects-bench.exe"
     Copy-Item -LiteralPath $binary -Destination $app
     $start = [Diagnostics.ProcessStartInfo]::new($app)
     $start.UseShellExecute = $false
@@ -144,9 +158,13 @@ try {
     $start.Environment['APPDATA'] = "$run/roaming"
     $start.Environment['LOCALAPPDATA'] = "$run/local"
     $start.Environment['OPENPLAYER_WINDOWS_SMOKE_PROFILE'] = 'cadence'
+    [void]$start.Environment.Remove('OPENPLAYER_RENDER_TIMINGS')
+    if ($RenderTimings) { $start.Environment['OPENPLAYER_RENDER_TIMINGS'] = '1' }
     if ($Interpolator) { $start.Environment['OPENPLAYER_BENCH_INTERPOLATOR'] = $manifest.id }
     $start.Environment['OPENPLAYER_BENCH_MEDIA'] = $mediaPath
     $start.Environment['OPENPLAYER_BENCH_CASE'] = $Cases
+    if ($Renderer) { $start.Environment['OPENPLAYER_WINDOWS_RENDERER'] = $Renderer }
+    $start.Environment['OPENPLAYER_FULLSCREEN_CYCLES'] = "$FullscreenCycles"
     if ($CheckColorBars) { $start.Environment['OPENPLAYER_TEST_COLOR_BARS'] = '1' }
     $start.Environment['OPENPLAYER_BENCH_WIDTH'] = "$Width"
     if ($Cases -eq 'memory') { $start.Environment['OPENPLAYER_MEMORY_CYCLES'] = "$MemoryCycles" }
@@ -155,6 +173,7 @@ try {
         $null = $start.Environment.Remove($key)
     }
     if ($NeuralGpu -ge 0) { $start.Environment['OPENPLAYER_BENCH_NR_GPU'] = "$NeuralGpu" }
+    if ($PlaybackGpu -ge 0) { $start.Environment['OPENPLAYER_BENCH_ADAPTER'] = "$PlaybackGpu" }
     if ($GenerationGpu -ge 0) { $start.Environment['OPENPLAYER_BENCH_FG_GPU'] = "$GenerationGpu" }
     if ($Cases -eq 'studio') {
         if (!$Example) { throw 'Supply -Example with a trusted, extracted AI Subtitles package.' }
@@ -205,6 +224,15 @@ try {
     }
     if ($proc.ExitCode -ne 0 -or $log.Result -notmatch 'CADENCE end ' -or $log.Result -match 'queue stalled') {
         throw "Check $run/effects.log"
+    }
+    if ($Renderer -eq 'vulkan' -and
+        ($log.Result -notmatch 'OpenPlayer: Vulkan renderer ready' -or $log.Result -match 'OpenPlayer: Vulkan unavailable')) {
+        throw "Vulkan was requested but did not remain active. Check $run/effects.log"
+    }
+    if ($RenderTimings) {
+        $stages = "$run/roaming/render-stages.jsonl"
+        if (!(Get-Item -LiteralPath $stages -ErrorAction SilentlyContinue).Length) { throw "No stage timings in $run" }
+        Write-Host "Render stages in $stages"
     }
 } finally {
     foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }

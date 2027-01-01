@@ -3,6 +3,8 @@
 //! are used by workers, OSD-only renderers and the network compatibility path.
 pub mod input;
 mod server;
+use crate::DecodePath;
+pub use crate::decode::VulkanDecoder;
 use libmpv2::{
     Error, Format, Mpv as Direct, Result,
     events::{Event, PropertyData},
@@ -32,9 +34,118 @@ pub struct Control {
     op: Operation,
 }
 
+#[cfg(test)]
+#[test]
+fn render_paths_change_only_automatic_hardware_selection() {
+    use DecodePath::{VideoToolbox, Vulkan};
+    use VulkanDecoder::{Automatic, Native, Nvdec, VaApi};
+    for (path, order) in [
+        (Vulkan(Automatic), "vaapi,nvdec,vulkan,auto-copy"),
+        (Vulkan(Native), "vulkan,vaapi,nvdec,auto-copy"),
+        (Vulkan(VaApi), "vaapi,vulkan,auto-copy"),
+        (Vulkan(Nvdec), "nvdec,vulkan,auto-copy"),
+        (VideoToolbox, "videotoolbox,auto-copy"),
+    ] {
+        for (name, before, expected) in [
+            ("hwdec", crate::AUTO_HWDEC, order),
+            ("hwdec", "no", "no"),
+            ("hwdec", "vaapi-copy", "vaapi-copy"),
+            ("hwdec", "nvdec-copy", "nvdec-copy"),
+            ("other", crate::AUTO_HWDEC, crate::AUTO_HWDEC),
+        ] {
+            let control = Control {
+                client: 0,
+                op: Operation::Set(name.into(), Value::Text(before.into())),
+            }
+            .with_automatic_decoder(path);
+            let Operation::Set(property, Value::Text(value)) = control.op else {
+                panic!("lost a property setting");
+            };
+            assert_eq!(name, property);
+            assert_eq!(expected, value);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_vulkan_rewrites_only_automatic_hwdec() {
+    for (name, before, expected) in [
+        (
+            "hwdec",
+            DecodePath::windows(false).hwdec(),
+            DecodePath::WindowsVulkan {
+                prefer_video: false,
+            }
+            .hwdec(),
+        ),
+        (
+            "hwdec",
+            DecodePath::windows(true).hwdec(),
+            DecodePath::WindowsVulkan { prefer_video: true }.hwdec(),
+        ),
+        ("hwdec", "no", "no"),
+        ("hwdec", "d3d11va-copy", "d3d11va-copy"),
+        ("hwdec", "vulkan-copy", "vulkan-copy"),
+        ("other", "auto-safe", "auto-safe"),
+    ] {
+        let control = Control {
+            client: 1,
+            op: Operation::Set(name.into(), Value::Text(before.into())),
+        }
+        .with_windows_vulkan();
+        let Operation::Set(property, Value::Text(value)) = control.op else {
+            panic!("lost property")
+        };
+        assert_eq!(property, name);
+        assert_eq!(value, expected);
+    }
+}
+
+impl Control {
+    #[cfg(any(test, windows))]
+    pub fn with_windows_vulkan(mut self) -> Self {
+        if let Operation::Set(name, Value::Text(value)) = &mut self.op
+            && name == "hwdec"
+        {
+            for prefer_video in [false, true] {
+                if value == DecodePath::windows(prefer_video).hwdec() {
+                    *value = DecodePath::WindowsVulkan { prefer_video }.hwdec().into();
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// Apply only after successful interop negotiation. Preserve software mode
+    /// and explicit decoder choices, including those made by plugins.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    fn with_automatic_decoder(mut self, path: DecodePath) -> Self {
+        if let Operation::Set(name, Value::Text(value)) = &mut self.op
+            && name == "hwdec"
+            && value == crate::AUTO_HWDEC
+        {
+            *value = path.hwdec().into();
+        }
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_videotoolbox(self) -> Self {
+        self.with_automatic_decoder(DecodePath::VideoToolbox)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_vulkan_decode(self, decoder: VulkanDecoder) -> Self {
+        self.with_automatic_decoder(DecodePath::Vulkan(decoder))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Operation {
     Clock(bool),
+    CaptionSample { speech: bool },
     Tracks,
     Get(String, Kind),
     Set(String, Value),
@@ -50,6 +161,7 @@ enum Operation {
 
 #[derive(Serialize, Deserialize)]
 pub enum Value {
+    CaptionSample(Option<crate::CaptionSample>),
     Clock {
         eof: bool,
         paused: bool,
@@ -193,11 +305,17 @@ impl Change {
     }
 }
 
+struct GrantedPath {
+    path: String,
+    #[cfg(target_os = "linux")]
+    media: Option<std::fs::File>,
+}
+
 struct Connection {
     worker: Arc<Worker>,
     // Map worker-only stream IDs to host-authorized paths. Never interpret a
     // string supplied by a decoder as permission to open another local file.
-    paths: Mutex<HashMap<String, String>>,
+    paths: Mutex<HashMap<String, GrantedPath>>,
 }
 
 struct Remote {
@@ -230,6 +348,11 @@ impl Remote {
     fn command(&self, name: &str, args: &[&str]) -> Result<()> {
         if matches!(name, "loadfile" | "sub-add" | "audio-add") {
             let (path, rest) = args.split_first().ok_or_else(failed)?;
+            #[cfg(target_os = "linux")]
+            let (input, file) =
+                input::Input::playback(&self.shared.worker.process, Path::new(path))
+                    .map_err(|_| Error::Raw(libmpv2::mpv_error::LoadingFailed))?;
+            #[cfg(not(target_os = "linux"))]
             let input = input::Input::open(&self.shared.worker.process, Path::new(path))
                 .map_err(|_| Error::Raw(libmpv2::mpv_error::LoadingFailed))?;
             let response = self.call(Operation::Load(
@@ -244,7 +367,14 @@ impl Remote {
             if name == "loadfile" {
                 paths.clear()
             }
-            paths.insert(url, path.to_string());
+            paths.insert(
+                url,
+                GrantedPath {
+                    path: path.to_string(),
+                    #[cfg(target_os = "linux")]
+                    media: (name == "loadfile").then_some(file),
+                },
+            );
         } else {
             self.call(Operation::Command(
                 name.into(),
@@ -265,7 +395,7 @@ impl Remote {
                 .lock()
                 .map_err(|_| failed())?
                 .get(value)
-                .cloned()
+                .map(|grant| grant.path.clone())
                 .ok_or_else(failed)?;
         }
         T::from_value(result)
@@ -315,6 +445,16 @@ impl Mpv {
             .then(|| tracks.into_iter().map(|t| t.0).collect())
     }
 
+    pub(crate) fn remote_caption_sample(&self, speech: bool) -> Option<crate::CaptionSample> {
+        let Inner::Remote(remote) = &self.0 else {
+            return None;
+        };
+        match remote.call(Operation::CaptionSample { speech }).ok()? {
+            Value::CaptionSample(sample) => sample,
+            _ => None,
+        }
+    }
+
     // A single clock sample per poll avoids six synchronous IPC round trips.
     pub(crate) fn remote_clock(&self, ended: bool) -> Result<crate::ClockSample> {
         let Inner::Remote(remote) = &self.0 else {
@@ -358,6 +498,22 @@ impl Mpv {
 
     pub fn isolated(&self) -> bool {
         matches!(self.0, Inner::Remote(_))
+    }
+
+    /// Clone the existing read grant, never a path returned by the decoder.
+    #[cfg(target_os = "linux")]
+    pub fn recording_input(&self, source: &str) -> Option<std::fs::File> {
+        let Inner::Remote(remote) = &self.0 else {
+            return None;
+        };
+        let paths = remote.shared.paths.lock().ok()?;
+        paths
+            .values()
+            .find(|g| g.media.is_some() && g.path == source)?
+            .media
+            .as_ref()?
+            .try_clone()
+            .ok()
     }
 
     /// Share the playback connection with the Unix software renderer.

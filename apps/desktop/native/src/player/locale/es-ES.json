@@ -1,4 +1,34 @@
 {
+  "queueSort": {
+    "smart": "Orden inteligente",
+    "episode": "Temporada y episodio",
+    "name": "Nombre de archivo",
+    "pinyin": "Pinyin",
+    "music": "Artista, álbum y pista",
+    "added": "Orden de adición",
+    "modified": "Fecha de modificación",
+    "size": "Tamaño",
+    "duration": "Duración",
+    "resolution": "Resolución",
+    "fps": "Fotogramas por segundo",
+    "type": "Tipo de archivo",
+    "recent": "Reproducción reciente",
+    "unplayed": "Sin reproducir primero",
+    "shuffle": "Mezclar una vez",
+    "recursive": "Incluir subcarpetas",
+    "scanning": "Buscando · {count} encontrados",
+    "empty": "No hay archivos reproducibles en la carpeta"
+  },
+  "playbackGpu": {
+    "device": "GPU de reproducción",
+    "deviceDescription": "Tras reiniciar, se usa para D3D11 y la decodificación predeterminada. Selección automática si falta. La interpolación y el renderizado neuronal conservan su GPU.",
+    "auto": "Automática",
+    "missing": "No disponible · Automática",
+    "vulkan": "Probar Vulkan Video (experimental)",
+    "vulkanDescription": "Permite usar Vulkan Video para decodificar por hardware. El renderizador Vulkan prueba primero los decodificadores compatibles del sistema. Esta opción no cambia el renderizador.",
+    "renderer": "Renderizar con Vulkan (experimental)",
+    "rendererDescription": "Tras reiniciar, los vídeos locales usan la GPU seleccionada. Si al iniciar no se pueden compartir los fotogramas, se usa D3D11. No afecta a la reproducción en red."
+  },
   "iconNames": {
     "bookmark": "Marcador",
     "camera": "Captura",
@@ -345,6 +375,7 @@
       "openMedia": "Abrir contenido multimedia",
       "togglePlayback": "Reproducir / Pausar",
       "restart": "Reiniciar",
+      "toggleShuffle": "Alternar reproducción aleatoria",
       "togglePlaylist": "Lista de reproducción",
       "seekBackward": "Retroceder 5 segundos",
       "seekForward": "Avanzar 5 segundos",
@@ -362,18 +393,35 @@
     }
   },
   "loop": {
-    "off": {
-      "label": "No repetir",
-      "description": "Se detiene cuando la reproducción llega al final"
+    "order": "Orden de reproducción",
+    "sequence": "En orden",
+    "shuffle": "Aleatorio",
+    "end": "Al terminar",
+    "manual": "Salto manual",
+    "through": {
+      "label": "Hasta el final",
+      "description": "Continuar desde el elemento actual hasta el final de la lista"
+    },
+    "all": {
+      "label": "Repetir lista",
+      "description": "Iniciar otra ronda al terminar la lista"
     },
     "one": {
       "label": "Repetir uno",
-      "description": "Vuelve a empezar el contenido actual al finalizar"
+      "description": "Repetir el elemento actual hasta que cambies manualmente"
     },
-    "all": {
-      "label": "Repetir la lista",
-      "description": "Continúa por la cola después de cada elemento"
+    "off": {
+      "label": "Solo el actual",
+      "description": "Detenerse tras el elemento actual. Puedes avanzar manualmente."
     }
+  },
+  "playlist": {
+    "allFiles": "Todos",
+    "upNext": "A continuación",
+    "emptyNext": "No quedan elementos en esta ronda",
+    "playNext": "Reproducir después",
+    "remove": "Quitar de la lista",
+    "drag": "Arrastrar para reordenar"
   },
   "hardware": {
     "hardware": "HW",
@@ -418,6 +466,8 @@
     "nativeView": "Mostrar paneles nativos",
     "browserSelection": "Leer la ruta del elemento que elijas en el explorador multimedia",
     "playbackRead": "Leer el estado y la posición de reproducción",
+    "queueRead": "Leer los títulos de la lista",
+    "queueWrite": "Modificar la lista y el modo de reproducción",
     "network": "Acceder a fuentes multimedia de red y a las URL indicadas",
     "storage": "Guardar preferencias del plugin",
     "export": "Exportar fragmentos de contenido multimedia local",
@@ -1005,7 +1055,7 @@
     "linuxWorkerUnavailable": "No se pudo iniciar el entorno aislado. No se abrió el archivo. Comprueba que bubblewrap esté instalado y que los espacios de nombres de usuario estén disponibles.",
     "workerStopped": "El proceso de reproducción se detuvo. Vuelve a abrir el archivo.",
     "speed": "Velocidad de reproducción",
-    "loopMode": "Modo de repetición",
+    "loopMode": "Modo de reproducción",
     "videoLayout": "Diseño de vídeo",
     "videoFit": "Ajustar",
     "videoFitDescription": "Muestra el fotograma completo",
@@ -1129,6 +1179,11 @@
     }
   },
   "monitor": {
+    "renderer": "Renderizador",
+    "hostMemory": "RAM de la app",
+    "workerMemory": "RAM de procesos",
+    "dedicatedGpu": "GPU dedicada",
+    "sharedGpu": "GPU compartida",
     "videoRate": "Tasa de bits de vídeo",
     "audioRate": "Tasa de bits de audio",
     "color": "Color",
@@ -1136,6 +1191,16 @@
     "target": "Tamaño de renderizado",
     "submitted": "Enviados",
     "dxgi": "DXGI",
+    "wall95": "Cuadro P95",
+    "wall99": "Cuadro P99",
+    "update95": "Actualización P95",
+    "prepare95": "Preparación P95",
+    "draw95": "Dibujo P95",
+    "shared95": "Textura P95",
+    "present95": "Envío P95",
+    "nr95": "GPU NR P95",
+    "retry": "Reintentos",
+    "wait95": "Espera P95",
     "nr": "NR",
     "generated": "Generados",
     "cpu": "Presentación en CPU",
@@ -1161,7 +1226,7 @@
     "stop": "Detener",
     "play": "Reproducir",
     "pause": "Pausar",
-    "openLoopMode": "Elegir modo de repetición",
+    "openLoopMode": "Elegir el modo de reproducción",
     "volume": "Volumen",
     "mute": "Silenciar",
     "unmute": "Desmutear",

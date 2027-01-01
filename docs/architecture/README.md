@@ -1,6 +1,6 @@
 # Desktop architecture
 
-[OpenPlayer roadmap](roadmap.md) · [中文路线图](roadmap.zh-CN.md) · [Regression checks](regression-checks.md)
+[OpenPlayer roadmap](roadmap.md) · [中文路线图](roadmap.zh-CN.md) · [Regression checks](regression-checks.md) · [Desktop thumbnails](desktop-thumbnails.md) · [4.3.0 measurements](../../tools/benchmarks/4.3.0.md)
 
 The desktop binary uses a GPUI Fast player window with separate native settings and theme designer windows. The host and plugins use GPUI Kit 1.0's `gpui-base` with the `gpui-fast` feature for switches, menus and progress. Playback controls, settings, the playlist, the file browser and its previews use the same Rust views on each platform. libmpv starts on first playback. Stopping releases the main playback core, and closing the browser releases the preview decoder. [Player sources](../../apps/desktop/native/src/player/)
 
@@ -10,9 +10,9 @@ The [theme SDK](../plugins/native-sdk.md#static-themes-and-icon-packs-37) descri
 
 | Platform | Video presentation | Installed update |
 | --- | --- | --- |
-| Windows | D3D11 swap chain composed with the GPUI window | The verified NSIS installer closes the matching installation, updates silently and relaunches it on success. |
-| macOS | A dedicated software render thread delivers [isolated local frames](macos-isolation.md) to GPUI | The updater stages and checks the bundle, swaps it into a writable location and restarts. Read-only locations fall back to Finder. |
-| Linux | The same frame upload in a GPUI X11 or Wayland window | The Debian package uses apt with PolicyKit. The AppImage is replaced atomically. The player restarts after installation. |
+| Windows | D3D11 swap chain composed with the GPUI window, with an optional [Vulkan render target](windows-vulkan.md) for local playback | The verified NSIS installer closes the matching installation, updates silently and relaunches it on success. |
+| macOS | Apple Silicon uses a dedicated render thread for [isolated local frames](macos-isolation.md), with direct Metal sampling of eligible private IOSurfaces, a readback path and a software fallback | The updater stages and checks the bundle, swaps it into a writable location and restarts. Read-only locations fall back to Finder. |
+| Linux | GPUI reuses a video texture on X11 and Wayland. The [AppImage](../../tools/benchmarks/linux-vulkan-4.1.0.md) also supports Vulkan and DMA-BUF. | The Debian package uses apt with PolicyKit. The AppImage is replaced atomically. The player restarts after installation. |
 
 The release checker filters the stable GitHub releases by installed major version, architecture and package type. The download is verified against the matching SHA-256 before installation. The Linux and macOS packages ship the unified native interface starting with 2.0.1. [Updater](../../crates/openplayer-updater/src/lib.rs) · [2.0.1 release notes](../releases/v2.0.1.md)
 
@@ -30,11 +30,21 @@ On [Ubuntu 24.04](https://documentation.ubuntu.com/release-notes/24.04/), AppArm
 
 Linux 4.0 uses [bubblewrap](../../crates/openplayer-isolation/src/bubblewrap.rs) by default for local playback, local video in plugin views, thumbnails, seek previews and media information. The Debian package depends on `bubblewrap` 0.8 or later. AppImage users also need `/usr/bin/bwrap` on the host. System policy must allow unprivileged user namespaces. If the sandbox cannot start, local playback reports an error and leaves the file closed.
 
-The [broker](../../crates/openplayer-isolation/src/linux.rs) passes read-only media descriptors over Unix sockets. The [playback worker](../../apps/desktop/native/src/player/isolation/linux.rs) renders into a host-sized shared buffer. An independent Unix stream carries fixed-size draw requests and one-byte replies so a blocking mpv property query cannot delay the next draw. Aligned frames go straight to the shared buffer. The host reads completed pixels into its own memory before passing them to GPUI.
+The [broker](../../crates/openplayer-isolation/src/linux.rs) passes read-only media descriptors over Unix sockets. The [playback worker](../../apps/desktop/native/src/player/isolation/linux.rs) renders into a host-sized shared buffer. An independent Unix stream carries fixed-size draw requests and one-byte replies so a blocking mpv property query cannot delay the next draw. By default, aligned frames go straight to the shared memory buffer. The host reads completed pixels and updates a reusable GPUI texture.
 
-The AppImage enables VA-API through DRM render nodes and can use the system VA libraries alongside the installed driver. The primary player uses fast color conversion by default. Enable **High-precision color conversion** under **Settings → Playback** to restore the previous chroma and rounding behavior while retaining hardware decode.
+The AppImage [checks Vulkan capabilities](linux-vulkan.md) on the available devices for the main local video. The host checks device and driver identities, clears two dedicated [DMA-BUF slots](../../apps/desktop/native/src/player/video_unix/dmabuf.rs) as they are allocated and grants their descriptors to the playback worker. The worker renders offscreen and returns a status byte. GPUI samples the completed slot into its own texture. For stable video-only frames on Linux the desktop refreshes that texture without laying out the entire window again. A failed import switches to shared memory. An unavailable render API keeps the software renderer. Both fallbacks retain the selected isolation mode. Plugin viewports, previews, network playback and the SDK keep their existing paths.
+
+Short local recordings can lose their first keyframe when a long GOP exceeds the playback cache. On Linux the [recording writer](../../apps/desktop/native/src/player/capture/linux_remux.rs) can recover these packets from the original read grant. It runs the system FFmpeg in a separate bubblewrap process with a seekable input and a single temporary output descriptor, without mounting either user directory. This optional path needs FFmpeg with the `fd` protocol. If unavailable, the writer retains mpv's continuous recording.
+
+The AppImage enables VA-API through DRM render nodes and can use the system VA libraries alongside the installed driver. The software renderer uses fast color conversion by default. Enable **High-precision color conversion** under **Settings → Playback** to restore the previous chroma and rounding behavior while retaining hardware decode.
+
+For a sandboxed player using the Pulse socket, the broker checks the local server's PID file and process name. When it identifies PipeWire's Pulse server, it passes a boolean hint so mpv uses server timing. Native PulseAudio and unknown servers keep mpv's default timing. This adds no device or filesystem grants.
+
+Linux and macOS local playback share a [software scaler](../../apps/desktop/native/src/player/isolation/scaler.rs). At 50 fps or above, inputs of at least 3840 × 2160 pixels by area use bicubic luma and bilinear chroma when both dimensions shrink. All other sizes and rates keep Lanczos. The worker retains the requested pixel dimensions and color conversion settings. Linux publishes the latest output size to the worker's control thread so that changing the scaler cannot block render acknowledgements. See the [Linux](../../tools/benchmarks/linux-4.1.0.md) and [Mac](../../tools/benchmarks/macos-4.1.0.md) measurements.
 
 The playback worker can access selected GPU devices and the session’s PulseAudio-compatible socket when available. Preview workers do not receive those grants. For local screenshots and original recordings, the playback worker writes to a private staging directory. The host copies from its pre-opened file descriptor and publishes the result in the selected directory. Long recordings can temporarily use space on both filesystems. Network playback, separate transcodes, exports and external tools run outside this sandbox. **Full access** keeps separate workers but removes bubblewrap restrictions. Confirming the change in Settings → Playback → Media security restarts the player automatically once pending tasks finish. Switching back to Sandbox takes effect on the next restart. [Regression checks](regression-checks.md#playback-checks)
+
+If the beginning of a local Linux recording has fallen outside the seekable cache, [keyframe recovery](../../apps/desktop/native/src/player/capture/linux_remux.rs) can run system FFmpeg in a **separate** bubblewrap sandbox. The writer uses an independent file offset on the input descriptor retained when recording began. It receives the input and temporary output by descriptor, without access to the user's source or output directory. It copies selected internal streams, including active subtitle tracks and Matroska attachments where supported. The host probes the result before replacing the bounded or continuous mpv recording. No additional playback cache or plugin permission is required.
 
 ## Changing playback code
 
@@ -79,6 +89,10 @@ cargo test --locked --workspace
 ## GitHub releases
 
 Pushing a stable `v4.x.y` tag builds four full packages and a lightweight Windows update, then stages a draft. The repository enables `OPENPLAYER_AUTO_PUBLISH`, so the draft publishes automatically once the three installation and upgrade jobs and the matching repository CI pass. For a single release, run the Release workflow on `main` with the matching tag and select `auto_publish`. The workflow compares uploaded files to the validated artifacts. The version in Cargo and the corresponding release notes must match the tag. [Release workflow](../../.github/workflows/release.yml)
+
+Each platform builds and validates its packages on one runner. The release job uploads the production files before enabling test updates, then downloads the same artifact to test the installation. The two upgrade fixtures reuse local dependencies and the Cargo build directory. Rerunning a platform reuses its uploaded candidate within that run. Staging waits for all platforms. Use a new run to rebuild a candidate from scratch.
+
+The [hosted runner retry workflow](../../.github/workflows/retry-hosted.yml) checks failed CI and Release runs on main and stable release tag pushes. It requests a retry only when GitHub reports that no hosted runner acquired the job and no steps ran. It stops at attempt four. Test failures, manual cancellations, PRs and mixed failures require review.
 
 GitHub Latest tracks the highest stable version. Maintenance releases for older versions keep their direct downloads. Regular in-app updates stay within the installed major version. OpenPlayer 2.5.1 offers a separate, optional upgrade to 3.x.
 

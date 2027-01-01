@@ -12,19 +12,30 @@ use openplayer_renderer::SoftwareRenderer as Decoder;
 use tokio::sync::{mpsc as async_mpsc, watch};
 
 type Size = (u32, u32);
-type Frame = Result<(Size, Vec<u8>)>;
+#[cfg(target_os = "linux")]
+use super::dmabuf::{Connection, Pixels, Pool};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) use crate::player::isolation::software::apple::Pixels;
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+type Pixels = Vec<u8>;
+type Frame = Result<(Size, Pixels)>;
 
 // mpv waits for render acknowledgements. Running the software render API on
 // the UI thread can block it behind a window paint or a property request.
-// Only the latest packed frame crosses threads. GPUI owns all image handles.
+// Only the latest frame or shared slot crosses threads. GPUI owns all image handles.
 pub(in crate::player) struct SoftwareRenderer {
     size: watch::Sender<Option<Size>>,
     latest: Arc<Mutex<Option<Frame>>>,
     worker: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    connection: Arc<Connection>,
 }
 
 impl SoftwareRenderer {
-    pub(in crate::player) fn new(mpv: Arc<Mpv>) -> Result<(Self, async_mpsc::Receiver<()>)> {
+    pub(in crate::player) fn new(
+        mpv: Arc<Mpv>,
+        #[cfg(target_os = "linux")] display: super::DisplayAdapter,
+    ) -> Result<(Self, async_mpsc::Receiver<()>)> {
         let (size, mut viewport) = watch::channel(Some((0, 0)));
         let (notify, updates) = async_mpsc::channel(1);
         let (ready, started) = mpsc::sync_channel(1);
@@ -34,7 +45,13 @@ impl SoftwareRenderer {
             .name("mpv-software".into())
             .spawn(move || {
                 let init = || -> Result<_> {
-                    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                    let mut builder = tokio::runtime::Builder::new_current_thread();
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    builder.enable_time();
+                    let runtime = builder.build()?;
+                    #[cfg(target_os = "linux")]
+                    let (render, events) = Decoder::new_on(mpv, display)?;
+                    #[cfg(not(target_os = "linux"))]
                     let (render, events) = Decoder::new(mpv)?;
                     Ok((runtime, render, events))
                 };
@@ -45,11 +62,37 @@ impl SoftwareRenderer {
                         return;
                     }
                 };
-                if ready.send(Ok(())).is_err() {
+                #[cfg(target_os = "linux")]
+                let link = Arc::new(Connection::new(
+                    render.device_id(),
+                    render.can_import_dma_buf(),
+                ));
+                #[cfg(target_os = "linux")]
+                let started = ready.send(Ok(link.clone()));
+                #[cfg(not(target_os = "linux"))]
+                let started = ready.send(Ok(()));
+                if started.is_err() {
                     return;
                 }
                 runtime.block_on(async {
+                    #[cfg(target_os = "linux")]
+                    let mut pool = Pool::default();
                     loop {
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        let resize = async {
+                            if let Some(at) = render.resize_deadline() {
+                                tokio::time::sleep_until(at.into()).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        tokio::select! {
+                            _ = resize => {},
+                            change = viewport.changed() => if change.is_err() { break },
+                            update = events.recv() => if update.is_none() { break },
+                        }
+                        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                         tokio::select! {
                             change = viewport.changed() => if change.is_err() { break },
                             update = events.recv() => if update.is_none() { break },
@@ -57,7 +100,23 @@ impl SoftwareRenderer {
                         let Some(size @ (width, height)) = *viewport.borrow_and_update() else {
                             break;
                         };
-                        let frame = match render.draw(width, height) {
+                        // One slot is being presented while the other can be
+                        // waiting, unsent, in this mailbox. Only replace the
+                        // unsent frame. Never wait for a GUI paint on resize.
+                        #[cfg(target_os = "linux")]
+                        if pool.busy() {
+                            output.lock().unwrap().take();
+                        }
+                        #[cfg(target_os = "linux")]
+                        let result = pool.draw(&mut render, &link, width, height);
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        let result = render.draw_for_window(width, height);
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            all(target_os = "macos", target_arch = "aarch64")
+                        )))]
+                        let result = render.draw(width, height);
+                        let frame = match result {
                             Ok(None) => continue,
                             Ok(Some(pixels)) => {
                                 render.report_swap();
@@ -74,18 +133,37 @@ impl SoftwareRenderer {
                     }
                 });
             })?;
-        started.recv().context("start software video renderer")??;
+        let ready = started.recv().context("start video renderer")?;
+        #[cfg(target_os = "linux")]
+        let connection = ready?;
+        #[cfg(not(target_os = "linux"))]
+        ready?;
         Ok((
             Self {
                 size,
                 latest,
                 worker: Some(worker),
+                #[cfg(target_os = "linux")]
+                connection,
             },
             updates,
         ))
     }
 
-    pub(in crate::player) fn draw(&mut self, width: u32, height: u32) -> Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "linux")]
+    pub(in crate::player) fn uses_vulkan(&self) -> bool {
+        self.connection.device.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fallback(&self, err: anyhow::Error) {
+        self.connection.disable(err);
+        self.size.send_modify(|_| {});
+    }
+
+    pub(in crate::player) fn draw(&mut self, width: u32, height: u32) -> Result<Option<Pixels>> {
+        #[cfg(target_os = "linux")]
+        self.connection.attach();
         let size = (width, height);
         self.size.send_if_modified(|old| {
             if *old == Some(size) {
@@ -155,13 +233,21 @@ fn isolated_av_playback() -> Result<()> {
 fn pending_frames_follow_resize_and_release_the_mpv_core() -> Result<()> {
     use std::time::{Duration, Instant};
     let mpv = Arc::new(openplayer_backend_mpv::create_player()?);
-    let (mut renderer, _updates) = SoftwareRenderer::new(mpv.clone())?;
+    let (mut renderer, _updates) = SoftwareRenderer::new(
+        mpv.clone(),
+        #[cfg(target_os = "linux")]
+        None,
+    )?;
     // Even with no consumer draining notifications, a resize must replace
     // the stale frame and teardown must never wait for another UI paint.
     for (width, height) in [(65, 48), (127, 73), (64, 32)] {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(bytes) = renderer.draw(width, height)? {
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+                let Pixels::Memory(bytes) = bytes else {
+                    panic!("unexpected shared frame without a GPUI window");
+                };
                 assert_eq!(bytes.len(), (width * height * 4) as usize);
                 break;
             }

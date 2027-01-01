@@ -18,6 +18,7 @@ mod color_bars;
 mod interaction;
 mod memory;
 pub(super) mod package_drop;
+mod seek;
 pub(super) mod settings;
 mod shelf_scroll;
 use crate::player::{
@@ -175,6 +176,7 @@ fn probe_xemfg_cadence() -> Result<()> {
             }
         }
     });
+    crate::player::video::finish_render_benchmark();
     outcome
         .borrow_mut()
         .take()
@@ -334,6 +336,12 @@ async fn exercise(
     if variant == "settings-video" {
         return settings::exercise(window, cx).await;
     }
+    if variant == "media-drop" {
+        return package_drop::media(window, cx).await;
+    }
+    if variant == "seek-latency" {
+        return seek::measure(window, cx).await;
+    }
     if variant == "package-drop" {
         return package_drop::exercise(window, cx).await;
     }
@@ -453,6 +461,86 @@ async fn exercise(
         );
         return Ok(());
     }
+    if variant == "seek-monitor" {
+        // Use a local clip at least 60 s long. Exercise the actual shortcut,
+        // including the gap between the last preview and precise positioning.
+        let main = window.update(cx, |v, w, cx| {
+            v.set_monitor(true, cx);
+            w.window_handle()
+        })?;
+        cx.background_executor()
+            .timer(Duration::from_millis(1700))
+            .await;
+        let before = sample(window, cx)?.position;
+        let mut stalled = 0;
+        for step in 0..60 {
+            if step < 30 && step % 3 == 0 {
+                main.update(cx, |_, w, cx| {
+                    w.dispatch_keystroke(gpui::Keystroke::parse("right").unwrap(), cx)
+                })?;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(22))
+                .await;
+            window.update(cx, |v, _, _| -> Result<()> {
+                let rows = v.renderer.as_ref().and_then(|r| r.monitor_rows());
+                ensure!(
+                    v.monitor_visible()
+                        && v.ui.playing
+                        && v.decode_stats.is_some()
+                        && rows.is_some_and(|rows| rows
+                            .first()
+                            .is_some_and(|row| row[0].0 == "monitor.input")),
+                    "lost input row during seek at sample {step}"
+                );
+                stalled += u32::from(!v.ui.advancing);
+                Ok(())
+            })??;
+        }
+        let after = sample(window, cx)?;
+        ensure!(
+            after.ready && (49.5..54.).contains(&(after.position - before)),
+            "seek result: {before} -> {after:?}"
+        );
+        window.update(cx, |v, _, cx| {
+            v.playback(openplayer_core::PlaybackCommand::SetPaused(true), cx);
+        })?;
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        let paused = sample(window, cx)?.position;
+        for (key, expected) in [("left", paused - 50.), ("right", paused)] {
+            for _ in 0..10 {
+                main.update(cx, |_, w, cx| {
+                    w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx)
+                })?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(65))
+                    .await;
+            }
+            // Do not use the UI's optimistic position as proof of delivery.
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            window.update(cx, |v, _, _| -> Result<()> {
+                let (mpv, _) = v.controller.plugin_media().context("no media")?;
+                let actual = mpv.get_property::<f64>("time-pos")?;
+                eprintln!("CADENCE {key} paused: expected {expected}, got {actual}");
+                ensure!(
+                    mpv.get_property::<bool>("pause")?
+                        && !mpv.get_property::<bool>("seeking")?
+                        && (expected - actual).abs() < 0.1,
+                    "did not settle on precise paused position"
+                );
+                Ok(())
+            })??;
+        }
+        eprintln!(
+            "CADENCE end {variant}: position {before} -> {}, sampling {stalled}/60",
+            after.position
+        );
+        return Ok(());
+    }
     if variant == "presentation250" {
         window.update(cx, |v, _, cx| {
             v.monitor = true;
@@ -476,6 +564,11 @@ async fn exercise(
                 );
                 for [(key, value), (other, second)] in report.rows().into_iter().take(3) {
                     eprintln!("CADENCE {key} {value}  {other} {second}");
+                }
+                if let Some(memory) = &v.memory_monitor {
+                    for [(key, value), (other, second)] in &memory.rows {
+                        eprintln!("CADENCE {key} {value}  {other} {second}");
+                    }
                 }
                 Ok(())
             })??;
@@ -872,7 +965,49 @@ async fn exercise(
         if std::env::var_os("OPENPLAYER_TEST_OUTPUT").is_some() && (nr > 0 || fg.is_some()) {
             probe_output(window, cx, fg.is_some()).await?;
         }
+        // Keep transitions separate from steady-state samples. The assertions
+        // below require the original effects to keep producing frames afterwards.
+        let cycles = std::env::var("OPENPLAYER_FULLSCREEN_CYCLES")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(10);
+        if cycles > 0 {
+            let original = window.update(cx, |_, w, _| w.is_fullscreen())?;
+            for _ in 0..cycles {
+                for expected in [!original, original] {
+                    window.update(cx, |v, w, cx| v.toggle_fullscreen(w, cx))?;
+                    let start = Instant::now();
+                    while !window.update(cx, |_, w, _| w.is_fullscreen() == expected)? {
+                        ensure!(
+                            start.elapsed() < Duration::from_secs(3),
+                            "{name} fullscreen transition stalled"
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                }
+            }
+            eprintln!("CADENCE {name} fullscreen round trips={cycles}");
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+        }
         let first = sample(window, cx)?;
+        if cycles > 0 && !first.ready {
+            // A minimized or cloaked window can suspend presentation while
+            // audio advances. Don't report that as six seconds of GPU stalls.
+            let (visible, loaded, advancing) = window.update(cx, |v, w, _| {
+                (w.visibility().is_visible(), v.ui.loaded, v.ui.advancing)
+            })?;
+            anyhow::bail!(
+                "{name} not ready after {cycles} full-screen cycles: visible={visible}, loaded={loaded}, advancing={advancing}, {first:?}"
+            );
+        }
         let trace_sources =
             std::env::var_os("OPENPLAYER_TEST_SOURCE_GAPS").is_some_and(|v| v == "1");
         if trace_sources {
@@ -880,6 +1015,11 @@ async fn exercise(
                 view.renderer.as_mut().unwrap().probe_sources = Some(Default::default());
             })?;
         }
+        window.update(cx, |v, _, _| {
+            if let Some(renderer) = &mut v.renderer {
+                renderer.set_render_case(Some(name));
+            }
+        })?;
         eprintln!("CADENCE begin {name} {:.3} {first:?}", tick_ms());
         if std::env::var_os("OPENPLAYER_TEST_SUBTITLE_LAYER").is_some() && (nr > 0 || fg.is_some())
         {
@@ -931,6 +1071,11 @@ async fn exercise(
         }
         let last = sample(window, cx)?;
         eprintln!("CADENCE end {name} {:.3} {last:?}", tick_ms());
+        window.update(cx, |v, _, _| {
+            if let Some(renderer) = &mut v.renderer {
+                renderer.set_render_case(None);
+            }
+        })?;
         if trace_sources {
             let trace = window
                 .update(cx, |view, _, _| {
