@@ -19,6 +19,7 @@ pub(super) mod plugins;
 mod quick_open;
 #[cfg(target_os = "linux")]
 mod resize_edges;
+mod saved;
 
 /// Keep hit targets above overlays without adding a layout node. Server-decorated
 /// windows and platforms with native resize borders keep their existing frame.
@@ -89,11 +90,7 @@ use super::{
     window_layout::{FitRequest, observe_manual_resize},
 };
 #[cfg(windows)]
-use super::{
-    hwnd,
-    settings::{ASSOCIATIONS, ExplorerPreview},
-    video::VideoEffect,
-};
+use super::{hwnd, settings::ExplorerPreview, video::VideoEffect};
 
 /// How far the pointer may drift from the click that hid the controls before a move shows them
 /// again: a hand nudges the mouse a pixel or two while clicking.
@@ -109,10 +106,12 @@ pub(super) use fields::EditTarget;
 struct ExternalDrag {
     paths: ExternalPaths,
     package_count: usize,
+    has_media: bool,
 }
 
 pub(super) struct PlayerView {
     monitor: bool,
+    observations: monitor::Observations,
     decode_stats: Option<monitor::DecodeStats>,
     #[cfg(windows)]
     memory_monitor: Option<monitor::MemoryMonitor>,
@@ -193,7 +192,7 @@ pub(super) struct PlayerView {
     context_entrance: Entrance<MenuPosition>,
     decode_motion: MotionState,
     volume_control: VolumeControl,
-    reduced_motion: bool,
+    pub(super) reduced_motion: bool,
     sample_task: Option<Task<()>>,
     key_seek_timer: Option<Task<()>>,
     held_seek_key: Option<String>,
@@ -228,6 +227,7 @@ pub(super) struct PlayerView {
     video_error: Option<String>,
     fields: fields::PlayerFields,
     pub(super) playlist_ui: super::panels::PlaylistUi,
+    saved_picker: Option<saved::Picker>,
     pub(super) update_status: UpdateStatus,
     pub(super) major_upgrade: Option<crate::updater::Update>,
     update_smoke: Option<UpdateSmoke>,
@@ -298,9 +298,7 @@ impl PlayerView {
                     view.focus.focus(window, cx);
                 }
                 #[cfg(windows)]
-                if view.ui.settings.as_deref() == Some(ASSOCIATIONS) {
-                    view.refresh_default_app_status(cx);
-                }
+                view.refresh_explorer_settings(cx);
             } else {
                 view.dismiss_filmstrip(cx);
                 view.slider_drag = None;
@@ -371,6 +369,7 @@ impl PlayerView {
         let now = Instant::now();
         let mut view = Self {
             monitor: false,
+            observations: Default::default(),
             decode_stats: None,
             #[cfg(windows)]
             memory_monitor: None,
@@ -483,6 +482,7 @@ impl PlayerView {
             guest_frames: Default::default(),
             video_error: None,
             playlist_ui: Default::default(),
+            saved_picker: None,
             update_status: UpdateStatus::default(),
             major_upgrade: None,
             update_smoke,
@@ -492,6 +492,7 @@ impl PlayerView {
             #[cfg(windows)]
             explorer_preview: ExplorerPreview::new(),
         };
+        view.check_restored_title();
         view.schedule_samples(cx);
         view.arm_idle(cx);
         view.start_update_checks(cx);
@@ -797,8 +798,9 @@ impl PlayerView {
     }
 
     fn draw_video(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.observe_submissions();
         #[cfg(windows)]
-        let monitor = self.ui.loaded && !self.ui.audio_only && self.monitor_visible();
+        let monitor = self.video_monitor_visible();
         #[cfg(windows)]
         if let Some(renderer) = &mut self.renderer {
             renderer.monitor(monitor);
@@ -843,6 +845,11 @@ impl PlayerView {
             self.restore_effect_subtitles(window)?;
         }
         if let Some(renderer) = &mut self.renderer {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            renderer.set_video_timeline(
+                (self.ui.loaded && !self.ui.loading && self.ui.advancing)
+                    .then_some(self.ui.timeline_generation),
+            );
             renderer.draw(window)?;
             #[cfg(windows)]
             if renderer.submitted_video {
@@ -852,7 +859,12 @@ impl PlayerView {
         Ok(())
     }
 
-    fn apply(&mut self, state: Arc<UiState>, cx: &mut Context<Self>, from_command: bool) {
+    pub(super) fn apply(
+        &mut self,
+        state: Arc<UiState>,
+        cx: &mut Context<Self>,
+        from_command: bool,
+    ) {
         if !state.timeline_preview
             || state.incognito != self.ui.incognito
             || !state.loaded
@@ -865,12 +877,11 @@ impl PlayerView {
         if state.settings.is_some() && self.ui.settings.is_none() {
             self.discover_video_devices(cx);
         }
-        if !state.playlist
-            || state.incognito != self.ui.incognito
-            || state.context.is_some()
-            || self.ui.queue_revision != state.queue_revision
+        self.playlist_ui.reconcile(&self.ui, &state);
+        if (!state.playlist || state.incognito != self.ui.incognito)
+            && self.saved_picker.take().is_some()
         {
-            self.playlist_ui.close_popup();
+            self.restore_quick_focus = true;
         }
         self.queue_sort.invalidate(
             self.controller.queue_revision(),
@@ -990,10 +1001,6 @@ impl PlayerView {
             }
             self.search_jump = None;
             self.settings_search = search_box::SearchBox::new(false, cx);
-            #[cfg(windows)]
-            if state.settings.as_deref() == Some(ASSOCIATIONS) {
-                self.refresh_default_app_status(cx);
-            }
         }
         self.sync_studio_state(&state);
         if self.ui.advancing != state.advancing {
@@ -1005,6 +1012,8 @@ impl PlayerView {
         }
         self.ui = state;
         if settings_changed {
+            #[cfg(windows)]
+            self.refresh_explorer_settings(cx);
             self.sync_settings_window(cx);
         }
         if self.ui.settings.is_some() && language_changed {
@@ -1205,7 +1214,7 @@ impl PlayerView {
         }));
     }
 
-    fn drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+    fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         if paths.0.iter().any(|p| super::plugin_open::is_package(p)) {
             self.preview_plugin_files(paths.0.to_vec(), cx);
             return;
@@ -1213,7 +1222,10 @@ impl PlayerView {
         if self.media_properties.is_some() || self.package_review_open() {
             return;
         }
-        if self.drop_export_files(&paths.0, cx) || self.drop_wall_files(&paths.0, cx) {
+        let append_to_playlist = self.playlist_drop_target(window);
+        if !append_to_playlist
+            && (self.drop_export_files(&paths.0, cx) || self.drop_wall_files(&paths.0, cx))
+        {
             return;
         }
         if !self.accept_quick_drop(&paths.0, cx) {
@@ -1222,7 +1234,15 @@ impl PlayerView {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
-            self.playback(PlaybackCommand::Open(paths), cx);
+            if append_to_playlist {
+                self.open_files_to(
+                    FileRequest::from_selection(paths),
+                    opening::Destination::Playlist,
+                    cx,
+                );
+            } else {
+                self.playback(PlaybackCommand::Open(paths), cx);
+            }
         }
     }
 
@@ -1281,7 +1301,40 @@ impl PlayerView {
         cx.notify();
     }
 
-    pub(super) fn send(&mut self, kind: &'static str, value: Value, cx: &mut Context<Self>) {
+    pub(super) fn send(&mut self, kind: &str, value: Value, cx: &mut Context<Self>) {
+        match kind {
+            "togglePlaylistPin" => {
+                if self.ui.playlist {
+                    self.playlist_ui.pinned = !self.playlist_ui.pinned;
+                    cx.notify();
+                }
+                return;
+            }
+            "toggleSpeed" | "toggleLoop" | "toggleTracks" | "openTracks" => {
+                self.cancel_click();
+                self.close_playback_control_popup();
+                self.playlist_ui.close_popup();
+                if self.ui.playlist && !self.playlist_ui.pinned {
+                    self.controller.dispatch("togglePlaylist", Value::Null);
+                }
+            }
+            "togglePlaylist" => {
+                self.cancel_click();
+                let covered = self.close_playback_control_popup()
+                    || self
+                        .ui
+                        .panel
+                        .is_some_and(|p| p.covers_playlist(self.last_window_size.width));
+                self.controller.dismiss_playback_panels(true);
+                // A narrow window or plugin temporarily covers a pinned list.
+                // Reveal it without flipping the underlying visibility bit.
+                if covered && self.ui.playlist {
+                    self.after_command(cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
         if matches!(kind, "openSettings" | "openPlugins") {
             if self.inline_settings() && kind == "openSettings" {
                 self.sync_settings_window(cx);
@@ -1531,17 +1584,6 @@ impl PlayerView {
                 self.show_quick_open(mode, cx);
                 return;
             }
-            "togglePlaylist"
-                if self
-                    .ui
-                    .panel
-                    .is_some_and(|panel| panel.covers_playlist(self.last_window_size.width)) =>
-            {
-                // A small player temporarily hides the list behind the media
-                // controls. Return to it in one click, even after a resize.
-                self.controller.dispatch("closePanels", Value::Null);
-                self.controller.dispatch("togglePlaylist", Value::Null);
-            }
             "addSubtitle" => {
                 self.prompt_subtitle(cx);
                 return;
@@ -1595,6 +1637,12 @@ impl PlayerView {
             return;
         }
         match value.as_str() {
+            // Reuse the shortcut path. Dispatching directly to the controller
+            // cannot raise an existing Settings window when the page is unchanged.
+            Some(action @ ("togglePlaylist" | "toggleTracks" | "openSettings" | "openPlugins")) => {
+                self.controller.dispatch("closeContext", Value::Null);
+                self.send(action, Value::Null, cx);
+            }
             Some("toggleFullscreen") => {
                 self.send("closeContext", Value::Null, cx);
                 self.toggle_fullscreen(window, cx);
@@ -1980,7 +2028,7 @@ impl Render for PlayerView {
             window.request_animation_frame();
         }
         let has_panel = self.ui.panel.is_some()
-            || self.ui.playlist
+            || (self.ui.playlist && !self.has_playback_control_popup())
             || self.inline_settings()
             || self.ui.stream.is_some();
         let body_modal = self.guest_blocks_player()
@@ -2231,6 +2279,10 @@ impl Render for PlayerView {
                             .filter(|p| super::plugin_open::is_package(p))
                             .count();
                         v.external_drag = Some(ExternalDrag {
+                            has_media: paths
+                                .paths()
+                                .iter()
+                                .any(|p| crate::media_paths::is_supported_media_path(p)),
                             paths: paths.clone(),
                             package_count,
                         });
@@ -2265,12 +2317,10 @@ impl Render for PlayerView {
                 .child(self.stage(window, cx))
                 .children(self.service_caption(show_chrome));
         }
+        self.sync_sampling(cx);
         let show_monitor = self.monitor && !wall_open && !expanded;
         #[cfg(windows)]
-        self.monitor_memory(
-            show_monitor && f32::from(window.viewport_size().height) >= 280.,
-            cx,
-        );
+        self.monitor_memory(self.video_monitor_visible(), cx);
         if show_monitor {
             overlay = overlay.child(self.performance_monitor(window));
         }
@@ -2432,7 +2482,12 @@ impl Render for PlayerView {
                 )
             });
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        // Keep first-run information pending while it would cover the
+        // monitor. Actual access failures must still be visible immediately.
         if self.controller.media_access.notice
+            && (!show_monitor
+                || window.viewport_size().width >= px(864.)
+                || self.controller.media_access.status().is_some())
             && !modal
             && self.ui.settings.is_none()
             && self.ui.error.is_none()

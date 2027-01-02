@@ -116,29 +116,36 @@ impl PlayerView {
             .flex()
             .items_center()
             .gap(gap)
-            .children(self.playback_control_buttons(layout.inline_plugin_count, cx))
+            .children(
+                self.playback_control_buttons(layout.inline_plugin_count, cx)
+                    .into_iter()
+                    .map(panel_trigger),
+            )
             .children(
                 layout
                     .controls_at(ControlPosition::Tail)
                     .map(|control| self.native_toolbar_icon(control, window, cx)),
             )
             .when(layout.has_overflow, |el| {
-                el.child(command(
-                    tooltip(
-                        icon_button(
-                            "more-playback-controls",
-                            "more",
+                el.child(
+                    command(
+                        tooltip(
+                            icon_button(
+                                "more-playback-controls",
+                                "more",
+                                palette,
+                                self.playback_overflow_open(),
+                            ),
+                            self.ui.label("controls.morePlaybackControls"),
                             palette,
-                            self.playback_overflow_open(),
                         ),
-                        self.ui.label("controls.morePlaybackControls"),
-                        palette,
-                    ),
-                    "togglePlaybackPlugin",
-                    Value::Null,
-                    true,
-                    cx,
-                ))
+                        "togglePlaybackPlugin",
+                        Value::Null,
+                        true,
+                        cx,
+                    )
+                    .map(panel_trigger),
+                )
             });
         div()
             .absolute()
@@ -153,11 +160,13 @@ impl PlayerView {
             .py(px(if compact { 8. } else { 12. }))
             .map(|panel| super::widgets::chrome_fill(panel, palette.transport, window))
             .occlude()
-            // Its empty background dismisses the controls like the video; buttons don't.
+            // Its empty background closes an open panel; with none open it dismisses the
+            // controls like the video does. Buttons don't.
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _: &MouseDownEvent, _, _| {
-                    view.bar_press = Some(view.commands_sent);
+                cx.listener(|view, _: &MouseDownEvent, _, cx| {
+                    view.bar_press =
+                        (!view.dismiss_temporary_panels(cx)).then_some(view.commands_sent);
                 }),
             )
             .on_mouse_up(
@@ -210,7 +219,15 @@ impl PlayerView {
         } else {
             self.ui.label(label)
         };
-        let element = tooltip(element, label, self.palette);
+        let element = tooltip(element, label, self.palette).when(
+            matches!(
+                control,
+                NativePlaybackControl::Playlist
+                    | NativePlaybackControl::Loop
+                    | NativePlaybackControl::Tracks
+            ),
+            panel_trigger,
+        );
         if control == NativePlaybackControl::Fullscreen {
             command(element, "contextItem", json!(control.action()), true, cx)
         } else {
@@ -255,7 +272,7 @@ impl PlayerView {
                 .text_color(palette.accent)
                 .font_weight(FontWeight::SEMIBOLD);
                 command(
-                    tooltip(button, self.ui.label(control.label()), palette),
+                    panel_trigger(tooltip(button, self.ui.label(control.label()), palette)),
                     control.action(),
                     Value::Null,
                     true,
@@ -268,4 +285,10 @@ impl PlayerView {
                 .into_any_element(),
         }
     }
+}
+
+// A trigger resolves its own toggle on release. Closing on press as well
+// would immediately reopen the same panel.
+fn panel_trigger(button: Stateful<Div>) -> Stateful<Div> {
+    button.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }

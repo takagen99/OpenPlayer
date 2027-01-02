@@ -23,19 +23,19 @@ impl Staging {
             .rand_bytes(12)
             .suffix(&format!(".{extension}"))
             .tempfile_in(directory)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "snap-store")))]
         let name = source
             .path()
             .file_name()
             .and_then(|n| n.to_str())
             .context("Invalid staging name")?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "snap-store")))]
         let guest = source
             .path()
             .to_str()
             .context("Invalid staging path")?
             .to_owned();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(target_os = "linux", not(feature = "snap-store")))]
         let guest = format!("/run/openplayer-output/{name}");
         Ok(Self {
             source,

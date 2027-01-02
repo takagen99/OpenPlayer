@@ -16,6 +16,10 @@ pub(super) fn command(
     {
         return Ok((Command::new(exe), None));
     }
+    #[cfg(feature = "snap-store")]
+    if !harness {
+        return crate::snap::launch(&exe, role);
+    }
     let mut cmd = base()?;
     let output = worker(&mut cmd, &exe, role)?;
     Ok((cmd, output))
@@ -259,6 +263,13 @@ fn playback_devices(cmd: &mut Command) {
     ] {
         cmd.args(["--ro-bind-try", path, path]);
     }
+    for path in render_nodes() {
+        cmd.arg("--dev-bind-try").arg(&path).arg(&path);
+    }
+}
+
+pub(super) fn render_nodes() -> Vec<std::path::PathBuf> {
+    let mut nodes = vec![];
     // Render nodes are enough for VA-API. Do not grant modesetting or input.
     for (dir, prefix) in [("/dev/dri", "renderD"), ("/dev", "nvidia")] {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -269,14 +280,13 @@ fn playback_devices(cmd: &mut Command) {
                     .and_then(|n| n.strip_prefix(prefix))
                     .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
                 {
-                    cmd.arg("--dev-bind-try")
-                        .arg(entry.path())
-                        .arg(entry.path());
+                    nodes.push(entry.path());
                 }
             }
         }
     }
     for path in ["/dev/nvidiactl", "/dev/nvidia-uvm"] {
-        cmd.args(["--dev-bind-try", path, path]);
+        nodes.push(path.into());
     }
+    nodes
 }
