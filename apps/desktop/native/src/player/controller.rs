@@ -13,6 +13,7 @@ mod preferences;
 mod tests;
 mod ui;
 pub(super) use ui::LayoutSnapshot;
+pub(super) use ui::transfer::Portable;
 pub(super) use ui::valid_accent;
 
 use std::{
@@ -181,6 +182,11 @@ impl Replacement {
     }
 }
 
+pub(super) struct NamedQueue {
+    pub(super) title: String,
+    pub(super) baseline: Arc<[u64]>,
+}
+
 pub(super) struct Controller {
     mpv: Option<Arc<Mpv>>,
     #[cfg(windows)]
@@ -197,6 +203,7 @@ pub(super) struct Controller {
     file_loops: Option<i64>,
     ui: UiState,
     queue: PlaybackQueue,
+    pub(super) named_queue: Option<NamedQueue>,
     private_queue: bool,
     media_generation: u64,
     finished_episode: bool,
@@ -267,6 +274,7 @@ impl Controller {
             ui: UiState::default(),
             queue: PlaybackQueue::default(),
             private_queue: false,
+            named_queue: None,
             media_generation: 0,
             finished_episode: false,
             current: None,
@@ -1011,6 +1019,15 @@ impl Controller {
     }
     pub(super) fn browser_cache_location(&self) -> Option<PathBuf> {
         let profile = self.store_path.parent()?.parent()?.file_name()?;
+        #[cfg(windows)]
+        if let Some(data) = crate::distribution::package_data() {
+            return Some(
+                data.parent()?
+                    .join("LocalCache")
+                    .join(profile)
+                    .join("browser-v1"),
+            );
+        }
         Some(dirs::cache_dir()?.join(profile).join("browser-v1"))
     }
 
@@ -1075,36 +1092,54 @@ impl Controller {
     }
 
     pub(super) fn toggle_favorite_directory(&mut self, directory: PathBuf) {
-        self.toggle_browser_favorite(directory, false);
-    }
-
-    pub(super) fn toggle_favorite_media(&mut self, path: PathBuf) {
-        if crate::media_paths::is_supported_media_path(&path) {
-            self.toggle_browser_favorite(path, true);
-        }
-    }
-
-    fn toggle_browser_favorite(&mut self, path: PathBuf, is_media: bool) {
-        if !path.is_absolute() || path.to_str().is_none() {
+        if !directory.is_absolute() || directory.to_str().is_none() {
             return;
         }
-        let (favorites, key) = if is_media {
-            (self.favorite_media.paths_mut(), preferences::FAVORITE_MEDIA)
-        } else {
-            (
-                &mut self.favorite_directories,
-                preferences::FAVORITE_DIRECTORIES,
-            )
-        };
+        let favorites = &mut self.favorite_directories;
         if let Some(index) = favorites
             .iter()
-            .position(|favorite| media::same_local_path(favorite, &path))
+            .position(|favorite| media::same_local_path(favorite, &directory))
         {
             favorites.remove(index);
         } else {
-            favorites.push(path);
+            favorites.push(directory);
         }
-        match serde_json::to_string(favorites) {
+        let serialized = serde_json::to_string(favorites);
+        self.persist_browser_favorites(preferences::FAVORITE_DIRECTORIES, serialized);
+    }
+
+    #[cfg(test)]
+    pub(super) fn toggle_favorite_media(&mut self, path: PathBuf) {
+        let favorite = !self.is_media_favorite(&path);
+        self.set_media_favorites(vec![path], favorite);
+    }
+
+    pub(super) fn set_media_favorites(&mut self, paths: Vec<PathBuf>, favorite: bool) {
+        if self.favorite_media.set_many(paths, favorite) {
+            self.persist_browser_favorites(
+                preferences::FAVORITE_MEDIA,
+                serde_json::to_string(self.favorite_media.paths()),
+            );
+        }
+    }
+
+    pub(super) fn relocate_media_favorites(&mut self, changes: &[(PathBuf, PathBuf)]) -> bool {
+        if !self.favorite_media.relocate(changes) {
+            return false;
+        }
+        self.persist_browser_favorites(
+            preferences::FAVORITE_MEDIA,
+            serde_json::to_string(self.favorite_media.paths()),
+        );
+        true
+    }
+
+    fn persist_browser_favorites(
+        &mut self,
+        key: &'static str,
+        serialized: serde_json::Result<String>,
+    ) {
+        match serialized {
             Ok(value) => {
                 self.preferences.set(key, Some(value));
                 self.schedule_settings();
@@ -1616,6 +1651,21 @@ impl Controller {
         self.open_ordered(paths, append)
     }
 
+    pub(super) fn enqueue_ordered(&mut self, paths: Vec<String>) {
+        #[cfg(windows)]
+        let paths = paths.into_iter().map(media::mpv_path).collect();
+        self.append_queue_files(paths);
+    }
+
+    fn append_queue_files(&mut self, paths: Vec<String>) -> bool {
+        if !self.queue.append_local(paths) {
+            return false;
+        }
+        self.private_queue |= self.ui.incognito;
+        self.refresh_queue_items();
+        true
+    }
+
     pub(super) fn open_ordered(&mut self, paths: Vec<String>, append: bool) -> Result<()> {
         #[cfg(windows)]
         let paths = paths.into_iter().map(media::mpv_path).collect::<Vec<_>>();
@@ -1625,12 +1675,12 @@ impl Controller {
         let directory = local_media_directory(first);
         if !append {
             self.replace_queue(paths.into_iter().map(Media::local).collect(), true)?;
-            self.ui.playlist = self.queue.entries().len() > 1;
+            // Opening a saved single-item queue in the sidebar must not
+            // close it and discard its pinned state.
+            self.ui.playlist |= self.queue.entries().len() > 1;
         } else {
-            if self.queue.append_local(paths) {
-                self.private_queue |= self.ui.incognito;
+            if self.append_queue_files(paths) {
                 self.ui.playlist = self.queue.entries().len() > 1;
-                self.refresh_queue_items();
             }
             if self.current.is_none() {
                 self.open_index(0, true)?;
@@ -1650,6 +1700,7 @@ impl Controller {
         self.load(first.clone(), resume)?;
         self.private_queue = self.ui.incognito;
         self.queue = PlaybackQueue::new(entries);
+        self.named_queue = None;
         self.queue.select(0);
         self.refresh_queue_items();
         Ok(())
@@ -1687,9 +1738,19 @@ impl Controller {
     }
 
     fn refresh_queue_items(&mut self) {
+        if self.queue.entries().is_empty() || self.private_queue {
+            self.named_queue = None;
+        }
         self.queue.set_shuffle(self.playback.shuffle);
         self.ui.queue = self.queue.entries().iter().map(named_item).collect();
-        self.ui.queue_ids = self.queue.ids().into();
+        // Reuse the baseline on undo, so the per-frame footer can check
+        // one pointer instead of walking the entire playlist.
+        self.ui.queue_ids = self
+            .named_queue
+            .as_ref()
+            .filter(|named| named.baseline.as_ref() == self.queue.ids())
+            .map(|named| named.baseline.clone())
+            .unwrap_or_else(|| self.queue.ids().into());
         self.refresh_queue();
     }
 
@@ -1724,6 +1785,7 @@ impl Controller {
         self.load_at(media.clone(), position)?;
         self.private_queue = self.ui.incognito;
         self.queue = PlaybackQueue::new(vec![media]);
+        self.named_queue = None;
         self.queue.select(0);
         self.refresh_queue_items();
         self.ui.playlist = false;
@@ -1814,27 +1876,12 @@ impl Controller {
         let Some(mpv) = self.mpv.clone() else {
             return Ok(false);
         };
-        if !self.ui.loaded
-            || !seconds.is_finite()
-            || (mode == key_seek::Mode::Exact
-                && !mpv.get_property::<bool>("seekable").unwrap_or(false))
-        {
+        if !self.ui.loaded || !seconds.is_finite() || !backend::can_seek(&mpv, mode) {
             return Ok(false);
         }
-        let position = if self.ui.duration > 0. {
-            seconds.clamp(0., self.ui.duration)
-        } else {
-            seconds.max(0.)
-        };
+        let position = openplayer_core::key_seek::bounded_position(seconds, self.ui.duration);
         self.stop_capture_recording();
-        if mode != key_seek::Mode::Coalesce {
-            let flags = if mode == key_seek::Mode::Preview {
-                "absolute+keyframes"
-            } else {
-                "absolute+exact"
-            };
-            mpv.command("seek", &[&position.to_string(), flags])?;
-        }
+        backend::dispatch_seek(&mpv, position, mode)?;
         let now = Instant::now();
         self.session.seek_requested(position, now);
         self.ui.position = position;
@@ -1963,6 +2010,8 @@ fn local_media_directory(path: &str) -> Option<PathBuf> {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        self.remember_last_queue();
         self.sidecars.cancel();
         self.capture.cancel_encoding();
         self.stop_capture_recording();

@@ -35,6 +35,9 @@ pub(super) const VULKAN_RENDERER: &str = "windowsVulkanRenderer";
 pub(super) const HIGH_PRECISION_COLOR: &str = "highPrecisionColor";
 pub(super) const TITLEBAR_OPACITY: &str = "titlebarOpacity";
 pub(super) const TRANSPORT_OPACITY: &str = "transportOpacity";
+pub(super) const MONITOR_OPACITY: &str = "monitorOpacity";
+pub(super) const RESTORE_QUEUE: &str = "restoreQueue";
+pub(super) const LAST_QUEUE: &str = "lastLocalQueue";
 pub(super) const SHORTCUTS: &str = "nativeShortcutBindings";
 pub(super) const FAVORITE_DIRECTORIES: &str = "mediaFavoriteDirectories";
 pub(super) const FAVORITE_MEDIA: &str = "mediaFavoriteFiles";
@@ -111,7 +114,7 @@ fn decode_chords(value: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn encode_chords(bindings: &BTreeMap<String, String>) -> serde_json::Result<String> {
+pub(super) fn encode_chords(bindings: &BTreeMap<String, String>) -> serde_json::Result<String> {
     let mut stored: BTreeMap<_, _> = bindings
         .iter()
         .map(|(action, chord)| (action.as_str(), Some(chord.as_str())))
@@ -155,9 +158,11 @@ pub(super) fn storage_directory() -> PathBuf {
         None => "dev.openplayer.app".to_owned(),
     };
     #[cfg(windows)]
-    let data = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(PathBuf::from);
+    let data = crate::distribution::package_data().or_else(|| {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+    });
     #[cfg(unix)]
     let data = dirs::data_dir();
     data.unwrap_or_else(std::env::temp_dir)
@@ -183,6 +188,11 @@ impl Preferences {
         }
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(super) fn last_queue(&self) -> anyhow::Result<Option<String>> {
+        Ok(openplayer_storage::settings(&self.path, [LAST_QUEUE])?.remove(LAST_QUEUE))
+    }
+
     pub(super) fn read(&self) -> anyhow::Result<BTreeMap<&'static str, String>> {
         openplayer_storage::settings(
             &self.path,
@@ -200,6 +210,7 @@ impl Preferences {
                 MOUSE,
                 HIDE_DELAY,
                 TIMELINE_PREVIEW,
+                RESTORE_QUEUE,
                 #[cfg(windows)]
                 PLAYBACK_GPU,
                 #[cfg(windows)]
@@ -210,6 +221,7 @@ impl Preferences {
                 HIGH_PRECISION_COLOR,
                 TITLEBAR_OPACITY,
                 TRANSPORT_OPACITY,
+                MONITOR_OPACITY,
                 SHORTCUTS,
                 FAVORITE_DIRECTORIES,
                 FAVORITE_MEDIA,
@@ -249,6 +261,22 @@ impl Preferences {
         self.pending.insert(key, value);
     }
 
+    // Publish the six allowlisted keys atomically before changing the UI.
+    // Drop superseded queued values only after the transaction succeeds.
+    pub(super) fn commit_transfer(
+        &mut self,
+        mut changes: BTreeMap<&'static str, Option<String>>,
+    ) -> anyhow::Result<()> {
+        self.finish_directory();
+        let keys: Vec<_> = changes.keys().copied().collect();
+        openplayer_storage::write_settings(&self.path, &mut changes)?;
+        for key in keys {
+            self.pending.remove(key);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
@@ -271,7 +299,8 @@ impl Preferences {
             return decode_chords(value);
         }
         #[cfg(windows)]
-        if smoke_profile().is_none()
+        if crate::distribution::current().direct()
+            && smoke_profile().is_none()
             && let Some(path) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
         {
             let source = path.join(r"dev.openplayer.app\EBWebView\Default\Local Storage\leveldb");

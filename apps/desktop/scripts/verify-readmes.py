@@ -12,6 +12,8 @@ LATEST = f"{RELEASES}/latest"
 CHECKSUMS = f"{LATEST}/download/release-assets.json"
 PACKAGES = ("x64-setup.exe", "arm64.dmg", "amd64.deb", "amd64.AppImage")
 LINK = re.compile(r'(?:\]\(|(?:href|src|srcset)=")([^")]+)')
+# GitHub renders the film inline when its attachment URL is a paragraph of its own.
+FILM = re.compile(r"(?<=\n\n)https://github\.com/user-attachments/assets/[0-9a-f-]{36}(?=\n\n)")
 
 
 def verify_links(path, text, pages):
@@ -43,6 +45,9 @@ def verify(release):
         raise SystemExit("README translations do not match player locales")
 
     english = (ROOT / "README.md").read_text(encoding="utf-8")
+    film = FILM.findall(english)
+    if len(film) != 1:
+        raise SystemExit("README.md: embed one GitHub video attachment on its own line")
     if release:
         data = json.loads(release.read_bytes())
         if data["isDraft"] or data["isPrerelease"]:
@@ -59,8 +64,13 @@ def verify(release):
         releases = {link for link in LINK.findall(text) if link.startswith(f"{RELEASES}/")}
         if releases != {LATEST, CHECKSUMS} or re.search(r"^## .*\b\d+\.\d+\.\d+\b", text, re.M):
             raise SystemExit(f"{path}: use the latest release and checksum links without pinning a version")
-        if any(f"`{suffix}`" not in text for suffix in PACKAGES):
-            raise SystemExit(f"{path}: missing installer filename hint")
+        # Keep the release asset check above, even though package filenames
+        # are no longer repeated on every translated landing page.
+        links = [Path(urlsplit(url).path).name for url in LINK.findall(text)]
+        if "openplayer-cinema.gif" not in links or "openplayer-cinema.webp" not in links or "prefers-reduced-motion: reduce" not in text:
+            raise SystemExit(f"{path}: missing animated banner or reduced-motion alternative")
+        if FILM.findall(text) != film or "openplayer-film.mp4" in links:
+            raise SystemExit(f"{path}: embed the same video as README.md without a separate film link")
         if text.count("\n## ") != english.count("\n## "):
             raise SystemExit(f"{path}: check section count")
     print(f"{len(pages)} README editions, latest release and SHA-256 links verified")

@@ -16,6 +16,8 @@ Treat user-provided samples, subtitles, playlists and archives as untrusted. Pre
 
 ## Playback checks
 
+- **Thumbnail decoding.** With the [native runtime](../native-deps/README.md) available, run `cargo test --locked -p openplayer-desktop renders_thumbnail_from_odd_sized_chroma_subsampled_video` against the generated odd-sized YUV fixture.
+
 - **macOS media isolation.** Follow the [worker and hardware checks](macos-isolation.md) on Apple silicon. Check horizontal and vertical 4K output, paused resize, rejected surface offers, and recovery at a smaller size. Separate offscreen throughput from visible frame cadence. Run `cargo test --locked -p openplayer-isolation sandbox_workers -- --nocapture` and `cargo test --locked -p openplayer-isolation full_access_workers -- --ignored --nocapture` separately. Use a generated file and disposable profile for the consent/restart check. Verify a packaged app as well as the developer build.
 - **Windows worker permissions.** Run each command in a separate process using a private local temp directory. The first test checks the AppContainer identities and job limits for playback, preview, export and effects. Each worker reads a synthetic fixture by handle. Opening the input by name, reading or writing the neighboring file and creating a new file must return access denied. Playback and export may write the temporary output only after a grant. A new open must fail again after revocation. The second test checks the same operations under ordinary user permissions. The supplied input handle remains read-only in both modes. The local TCP listener is diagnostic only, as loopback policy varies. No user media or external service is involved.
 
@@ -44,7 +46,7 @@ Treat user-provided samples, subtitles, playlists and archives as untrusted. Pre
 - **Settings.** Open Settings twice while a video plays. Expect one resizable preferences window. Try keyboard navigation, a long-language dropdown and search in a narrow window. Confirm that keys typed in search do not control playback. Switch to the player and verify its shortcuts. Close the player with Settings open and verify both windows close. Reopen and verify the last normal size and page, with no search or undo state restored.
 - **Settings and Marketplace.** With both open, search in the marketplace, drag Settings by its title, minimize and restore it, then close it with the caption button. The marketplace should keep its search and the player should keep playing.
 - **Picture adjustment on Windows.** Minimize the playing video with Settings open. Choose **Picture → Adjust over video**. The player should return to the foreground with the playback bar hidden. Compare the panel with the configured playback bar opacity. Resize to a narrow window, scroll to the last option and verify that the header stays accessible. Return to Settings, then try **Done** and Escape in separate visits.
-- **Video with Settings open.** Use two different window sizes. Switch pages, resize Settings and move the pointer across the playing video. The image must keep its size and continue playing after Settings closes. Reopen Settings, resize the player and verify the video follows the player. On Windows the `settings-video` cadence probe checks callback routing and D3D11 buffer resizes during these transitions. Use a local video longer than 10 seconds.
+- **Video with Settings open.** Use two different window sizes. Cover Settings with the player and choose Settings from the player’s context menu. Check the original window returns to the front on the same page. Repeat after minimizing Settings. Switch pages, resize Settings and move the pointer across the playing video. The image must keep its size and continue playing after Settings closes. Reopen Settings, resize the player and verify the video follows the player. On Windows the `settings-video` cadence probe checks foreground activation, callback routing and D3D11 buffer resizes during these transitions. Use a local video longer than 10 seconds.
 - **Arrow seeking.** With a generated local clip longer than 60 seconds, compare automatic hardware decoding and software decoding in the default sandbox. From pause, tap Right ten times at roughly 75 ms intervals and then repeat with auto-repeat and a single release. Check that the final position is exactly 50 seconds later and still paused. Reverse direction mid-burst, seek with the pointer, switch files and stop before the timer expires. Check that no pending seek jumps to the previous target. Keep the performance monitor open during a playing burst and verify its input rows stay put.
   On Windows run `tools/benchmarks/windows-effects.ps1 -Media <clip> -Cases seek-monitor` and repeat with `-Cases seek-latency`. Set `OPENPLAYER_BENCH_HOLD=1` for the held-key run. The probe timestamps mpv restart events, which may precede presentation. Use a burned-in frame number and window capture for visible latency.
 - **Switching local files.** While playing, drag a second video into the window and check it replaces the first. Repeat from pause and with a normal Open command. Verify the new picture, advancing clock, and both mpv drop counters. On Windows use `-Cases media-drop` with `OPENPLAYER_BENCH_DROP_OFFSET_MS` varied from 0 to 160 to cover different points in the UI sampling interval. Set `OPENPLAYER_BENCH_OPEN_INSTEAD=1` for a normal Open command. The reported advancing interval starts after command dispatch and includes UI polling.
@@ -59,7 +61,7 @@ Treat user-provided samples, subtitles, playlists and archives as untrusted. Pre
 - **Window.** Play portrait and landscape footage, drag-resize, then press Ctrl+H to resume fitting. Check dragging from the stage, fullscreen, titlebar actions, focus and keyboard input. On Linux verify both X11 and Wayland. On macOS also open a file from Finder with the application already running.
 - **Update.** Exercise the installed package on an isolated release feed. Verify the original package survives a failed download, bad checksum or cancellation. Install the next fixture and confirm playback, favorites and history after relaunch. Windows uses NSIS, macOS opens the downloaded DMG, and Linux tests both apt and AppImage replacement. [Harness](../../apps/desktop/scripts/run-upgrade-smoke.mjs)
 
-## 3.5 local plugin packages
+## Local plugin packages
 
 Use a clean test profile and leave AI access off. Prepare trusted `.opplugin` builds of IPTV, Multi-stream Wall, Media Library and Segment Export in one folder. The [Windows drop probe](../../apps/desktop/scripts/test-package-drop.py) needs a visible desktop, pinned libmpv and FFmpeg on PATH. Set `OPENPLAYER_TEST_PACKAGES` to the folder containing `iptv.opplugin`, `multi-stream-wall.opplugin`, `media-library.opplugin` and `segment-export.opplugin`. Run from the repository root.
 
@@ -76,7 +78,7 @@ cargo test --locked --release --manifest-path tools/windows-plugin-preview/Cargo
 - **Window reuse.** Start with one local package and open another from the same profile. Check the original window shows both entries and no plugin was installed. Repeat with a playing window and verify that playback continues. Launch the desktop executable with a clip between two packages as positional arguments. Only the clip should enter the queue. Check that a different profile never receives the preview and that closing a window removes its preview registration.
 - **Explorer preview.** The [handler and NSIS checks](../../tools/windows-plugin-preview/README.md) use an isolated COM test and a temporary registry namespace. Also install in a test account, close OpenPlayer, press **Alt+P** and select a locally built package. Compare metadata and permissions with the manifest. Check that no player starts or plugin files appear. Select a damaged package and verify the previous details disappear. Test a lightweight update with the pane open, then uninstall and verify unrelated defaults remain intact.
 
-## 3.5 native plugin cards on Windows
+## Native plugin cards on Windows
 
 On a visible desktop, restore the pinned libmpv runtime, put ffmpeg on PATH and supply trusted development packages. Each probe uses a separate temporary profile and a generated silent clip. Omit an option to skip that package. Pass `--binary` with the path to a desktop library test executable to reuse a build.
 
@@ -86,7 +88,7 @@ python apps/desktop/scripts/test-plugin-cards.py --library ./media-library.opplu
 
 Over a shelf, verify that wheel and pixel input on the vertical axis move only the page. Horizontal input and Shift with the wheel should move only the hovered row. Check both ends, the player's volume and playback, and the handoff from nested vertical lists. Open details after scrolling a row, verify the new row starts at the left edge, then check that a refresh within a page preserves position. In the gallery, compare single and double clicks, resize the window and try all four layouts. The wall exercises `SessionRow` with real video sessions.
 
-## 3.5 Jellyfin library scans
+## Jellyfin library scans
 
 Run `cargo test --locked -p openplayer-sources --test protocols jellyfin` and `cargo test --locked -p openplayer-desktop --lib library::remote::tests`. For the interactive pass, use a test server with two libraries, nested series and enough episodes for multiple pages.
 
@@ -95,7 +97,15 @@ Run `cargo test --locked -p openplayer-sources --test protocols jellyfin` and `c
 - Observe progress while the scan runs during playback. Check it never moves backward and reaches 100% only after the catalog is committed. Refresh without changes and check for duplicate episodes.
 - Compare gzip and uncompressed item responses. Test a server that rejects the initial recursive query and verify directory traversal still finds the videos. Test a truncated gzip response and an incomplete later page. A failed refresh must preserve the previous catalog and must not mark unseen videos as missing. Retry with a valid response.
 
-## 3.4 playback interaction
+## Playback interaction
+
+- Set single click to Play / Pause and double click to Fullscreen. Click the picture outside each temporary panel and plugin popup. Check that dismissal consumes the click. In fullscreen, press Escape once per layer, starting with a playlist context menu, then the selection and playlist. Holding Escape must not skip layers.
+- With the playlist pinned and unpinned, drop two videos onto the list. Verify the appended order and uninterrupted playback. Repeat while stopped and check that playback stays stopped. Drop onto the picture to switch videos. In both the playlist and media browser, check Shift ranges, select all, right-click actions, and Escape. Select all in a text field must affect only its text.
+- Save the current queue from its title while playing. Check the clock keeps advancing on the current item. Drag a noncontiguous selection as a group, then update the saved order. Repeat with **Just this time** and reopen the saved version. Removing the playing item should select the first survivor, preserving pause if paused. Removing everything should stop playback and keep every file on disk.
+- With startup restoration off, reopen the player without arguments. Turn it on and quit on item 4 of 12 at 20:21. Reopen from a shortcut, both with a named playlist and an unsaved queue. Check the item, time and order. File and directory launches must take priority. Check a scheduled wake, a disconnected drive, clearing history, and a private session that ends after leaving private mode.
+- Add a folder containing only media files. Inspect the contents and verify the selected target is still the folder. Move a group of favorites, match them to a new directory, review the results, then cancel. Repeat and confirm. Check ambiguous names and unavailable drives remain untouched.
+- On Windows, upgrade a test profile with the legacy OpenPlayer association. Open five files in Explorer, then append two more. Check for one playback window, preserved order and no restart on append. Search for **File Explorer context menu** and check it opens **Interaction → Context menu**. Open both **Customize** panels, bring the player forward, then reopen Settings and check that both editors remain open. Hide Append with **−**, verify the preview and reopen Settings. Check that Play, the in-player menu and the default file association are unchanged. Hide Play, check the empty preview, then restore both commands with **+**. Confirm a failed read offers a retry and a failed write retains the previous state. Check that the File Explorer group is absent on Mac and Linux.
+- Upgrade a profile with a transparent playback bar and a custom panel opacity. Check that the performance monitor starts with the panel value. Change each of the three opacity sliders separately while the monitor is visible. Verify the text stays legible, restart, export and reimport settings, then reset just the monitor to 85%. On Windows, run `-Cases media-drop` for automated GPUI checks.
 
 Run the Windows probe in an elevated terminal with other OpenPlayer instances closed so that `powercfg /requests` identifies this run. Use a local seekable clip of at least 30 seconds. Repeat with an audio-only file.
 
@@ -131,7 +141,7 @@ Supply a local clip at least ten seconds long. The idle case leaves the queue em
 
 Both probes click the actual toolbar buttons for frame generation, neural rendering and AI subtitles. The video case pauses after the first round. Leave the pointer still after each click. Check that the right popup opens without starting a plugin job, reaches full opacity and keeps its content through fade-out. After dismissal, the popup must unmount without another mouse event. An idle or paused window must also stop the animation timer. With reduced motion, dismissal should be immediate. Compare input and paint times on the same machine. These checks leave effects and speech recognition off.
 
-## 3.1 workspace on Windows
+## Workspace on Windows
 
 Use a trusted sibling media library build and a local test clip long enough for the playback checks. The probe stages the selected clip and package in an isolated cadence profile. It checks docking during playback, expanding a browser folder, scanning, settings, Escape, opening an item and toggling playback with Space.
 
@@ -146,6 +156,10 @@ Also resize across the 1024 logical pixel navigation breakpoint, dock and expand
 For the Windows test harness, `library-start` takes a fresh, staged cadence profile with an enabled library and the `workspace.start` preference. Exercise it with `OPENPLAYER_BENCH_WIDTH` set to 1280 and 640. It checks the empty workspace, server form and home section preferences. The ignored `seed_independent_catalog_preview` test can stage a development profile from the trusted `media-library.opplugin` under an empty preview directory inside `target`. Use a copy of the generated storage directory for the test.
 
 For a playback comparison, run the isolated `catalog-load` case with a local 4K PQ fixture, and the `views240` case with `OPENPLAYER_WALL_BENCH` pointing to a long silent local clip. Run again with `OPENPLAYER_SCAN_FIXTURE=1` and 10,000 synthetic file entries in the isolated profile's `fixtures` directory. Compare progress, UI timer intervals and submitted frames on the same machine. Timer latency is not a measurement of video frame latency.
+
+## File clipboard on Windows
+
+Use an isolated desktop and a disposable profile. Check the [clipboard permission](../plugins/native-sdk.md#clipboard-writes-in-34), private mode and ownership of completed exports. Paste two exported paths containing spaces and Unicode into Explorer. Verify that a locked clipboard or an invalid request leaves existing content intact. Repeat these checks before replacing the platform adapter with upstream support.
 
 ## Windows picture and presentation
 
@@ -183,11 +197,11 @@ Include a clip with a long black opening, a portrait encoded using a rotation ta
 
 For Windows, run the [registration-free probe](../../tools/windows-thumbnail-provider/README.md) against the packaged DLL and the system provider. Keep the first extraction separate from repeated calls. Run `apps/desktop/scripts/test-windows-thumbnails.ps1` to test installation and restoration in a temporary registry namespace. On a test profile, also check fresh Explorer filenames with and without the optional component and after an OTA update.
 
-For Windows 2.3 and later, stage the full installer and the smaller update with both checksums. Check the HTTP request log for a matching libmpv and confirm it requests only the smaller package. With a missing or different runtime the client should choose the full installer. Standalone execution of the smaller package must leave the installation unchanged.
+On Windows, stage the full installer and the smaller update with both checksums. Check the HTTP request log for a matching libmpv and confirm it requests only the smaller package. With a missing or different runtime the client should choose the full installer. Standalone execution of the smaller package must leave the installation unchanged.
 
 For an installed update, throttle the download and check the byte counter, percentage and speed. Interrupt a transfer and corrupt a package separately. Neither failure should launch setup. Retry a valid update, check that exactly one updated player opens and verify the retained settings. Run the interactive installer separately to check the normal finish page.
 
-Start with Windows. Use the [reference figures](roadmap.md#performance-references) to guide investigation. A measurement alone never blocks a build, merge or release. Report freezes, failure to release resources and lost playback as separate functional issues.
+For 4.4, start with Apple silicon frame delivery, collect a Linux comparison on Bazzite and check Windows for regressions. Follow the [measurement plan](../../tools/benchmarks/4.4.0-plan.md) and [baseline references](roadmap.md#performance-references). A measurement alone never blocks a build, merge or release. Report freezes, failure to release resources and lost playback as separate functional issues.
 
 1. Record the build or commit, OS, CPU, GPU and driver, display refresh, viewport in physical pixels, power mode, media, cache state, active decoder and plugin settings. Use the same machine, media and settings for the released build and the candidate. Keep separate reports for different machines. For context, repeat comparable scenarios in mpv, PotPlayer on Windows and VLC where available.
 2. Measure cold launch from process start to the first interactive window. Separately time an open in a running app to the first visible video frame, a browser request to the first visible browser view, and input to visible feedback. Report cold and warm runs separately. Retain sample counts and raw timings, and report medians and tail latency when the sample size supports it.
@@ -196,9 +210,9 @@ Start with Windows. Use the [reference figures](roadmap.md#performance-reference
 
 ## Published build upgrade
 
-The [automated fixture](../../.github/workflows/package-validation.yml) builds two versions from the same checkout. For the 2.1.0 migration, also test a real upgrade in a disposable account on each supported package path.
+The [automated fixture](../../.github/workflows/package-validation.yml) builds two versions from the same checkout. Also test a real upgrade in a disposable account on each supported package path.
 
-1. Install the matching [published 2.0.5 package](https://github.com/AreChen/OpenPlayer/releases/tag/v2.0.5). Seed known history and resume positions, directory and media favorites, theme, keyboard shortcuts, playback bar visibility and an approved SDK 2.0.0 plugin. Keep a copy of the isolated profile.
+1. Install the matching [previous stable package in the same major series](https://github.com/AreChen/OpenPlayer/releases). Seed known history and resume positions, directory and media favorites, theme, keyboard shortcuts, playback bar visibility and approved API 2 and API 3 plugins. Keep a copy of the isolated profile.
 2. Play a different file and stream in Incognito. Turn it off during playback, stop and restart. Confirm the old entries remain visible and neither private item appears.
 3. Upgrade in place using the candidate installer or package. Relaunch with the same profile. Check playback, saved state and plugin actions. Unchanged packages should retain approval. Check that a changed plugin asks for approval again.
 4. Record the source and destination versions, package type, platform and result. Keep the existing cancellation, checksum failure and next-patch checks as separate evidence.

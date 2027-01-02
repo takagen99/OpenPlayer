@@ -1,9 +1,9 @@
 <p align="center">
-  <a href="https://player.playones.com/"><img src="docs/assets/readme/openplayer-orbit.webp" alt="OpenPlayer" width="100%"></a>
+  <a href="https://player.playones.com/"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/readme/openplayer-cinema.webp"><img src="docs/assets/readme/openplayer-cinema.gif" alt="OpenPlayer home — City of Glass at dusk" width="100%"></picture></a>
 </p>
 
 <p align="center">
-  <strong>A high-performance, AI-native, extensible media player for Windows, macOS and Linux.</strong>
+  <strong>OpenPlayer is a high-performance, AI-native open-source media player for Windows, Mac and Linux. It’s built for safer playback and easy customization through plugins.</strong>
 </p>
 
 <p align="center">
@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="https://github.com/AreChen/OpenPlayer/releases/latest"><img src="https://img.shields.io/badge/Download-7652C5?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Download"></a>
+  <a href="https://github.com/AreChen/OpenPlayer/releases/latest/download/release-assets.json"><img src="https://img.shields.io/badge/SHA--256-292436?style=for-the-badge&amp;logo=shieldsdotio&amp;logoColor=white" alt="SHA-256"></a>
   <a href="https://player.playones.com/"><img src="https://img.shields.io/badge/Website-292436?style=for-the-badge&amp;logo=homepage&amp;logoColor=white" alt="Website"></a>
   <a href="https://github.com/AreChen/openplayer-plugins"><img src="https://img.shields.io/badge/Plugins-292436?style=for-the-badge&amp;logo=webassembly&amp;logoColor=white" alt="Plugins"></a>
   <a href="docs/architecture/README.md"><img src="https://img.shields.io/badge/Docs-292436?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Docs"></a>
@@ -34,21 +35,19 @@
   <a href="docs/readme/de-DE.md"><img src="https://img.shields.io/badge/Deutsch-494458?style=flat" alt="Deutsch" height="24"></a>
 </p>
 
-## Highlights
+## Why we’re building OpenPlayer
 
-| Feature | What you can do |
-| --- | --- |
-| **Native playback** | Play local files with libmpv and a native Rust interface built on GPUI Fast. Step through frames or scrub with thumbnail previews. |
-| **Sandboxed playback** | OpenPlayer 4.0 runs local previews and playback in restricted processes by default on Windows, macOS and Linux. |
-| **Picture quality** | On Windows, play in HDR or add frame generation with LSFG4 or XeFG and neural rendering with DLSS NR on compatible hardware. |
-| **Media library** | Install the library plugin to browse local folders, Jellyfin, OpenList and WebDAV. Pick up an episode where you left off. |
-| **Extensions** | Install individual plugins for IPTV, recording and clip export, or build your own with Rust and WebAssembly. |
-| **AI controls** | Connect an assistant over MCP to search subtitles, arrange playlists and control individual player windows. |
-| **Multi-stream wall** | Watch up to 16 videos and live streams together. Click a tile to listen to it or double-click to enlarge it. |
+We started OpenPlayer to learn how media players work. Along the way, we decided to build the one we’d want to use every day.
+
+**Nobody likes waiting.** If you skip back five seconds to catch a line, you want to hear it right away. That’s why we keep working on faster starts, smoother playback and quicker jumps.
+
+**A little extra protection.** Even a tiny preview means opening a video. Since 4.0, local playback and previews run in separate processes with limited permissions by default. That helps protect your other files if something goes wrong. It can’t guarantee that a video is safe.
+
+**Your player should fit you.** Keep it simple, add a plugin or ask an AI assistant to help you build one. We’re still learning. [Tell us what’s missing](https://github.com/AreChen/OpenPlayer/issues) or [help us build it](CONTRIBUTING.md).
 
 ## Inside OpenPlayer
 
-![OpenPlayer playing Arctic Passage with the playback bar visible](docs/assets/readme/playback.webp)
+https://github.com/user-attachments/assets/82f2eb50-1d8f-4961-b49b-4460297fb987
 
 <details>
 <summary>Browse folders with video previews</summary>
@@ -56,33 +55,6 @@
 ![Browse folders with video previews](docs/assets/readme/media-browser.webp)
 
 </details>
-
-## Why isolate local media?
-
-Just opening a folder can make a decoder read a file to draw a thumbnail. OpenPlayer hands a restricted worker read-only access to the selected media, limiting what a faulty decoder can reach. Playback can start without scanning the entire file. The sandbox cannot certify a file as safe. Network streams and plugins themselves are outside its scope.
-
-Windows shares D3D11 textures with the player. macOS and Linux handle drawing separately so a slow playback command need not stall the next frame. On our Bazzite device, CPU time for 1080p30 playback fell by 49% compared with 3.10.5. Results vary by hardware and driver.
-
-[Scope, performance tests and upgrade guide](docs/releases/v4.0.0.md)
-
-## Download
-
-<p align="center">
-  <a href="https://github.com/AreChen/OpenPlayer/releases/latest"><img src="https://img.shields.io/badge/Download_latest_release-7652C5?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Download latest release"></a>
-  <a href="https://github.com/AreChen/OpenPlayer/releases/latest/download/release-assets.json"><img src="https://img.shields.io/badge/SHA--256-292436?style=for-the-badge&amp;logo=shieldsdotio&amp;logoColor=white" alt="SHA-256"></a>
-</p>
-
-In the release page’s **Assets** list, choose the installer by its filename ending.
-
-- **Windows x64** · `x64-setup.exe`
-- **macOS** · Apple Silicon `arm64.dmg`
-- **Linux x64** · `amd64.deb` · `amd64.AppImage`
-
-Upgrade from 3.x with the full installer. Linux requires bubblewrap 0.8 or later, including for AppImage.
-
-The macOS disk images are ad hoc signed and have not been notarized by Apple.
-
-Check for updates in **Settings → About**. On Windows, the player selects **Lightweight update** when the installed libmpv checksum matches. macOS and Linux download the full package.
 
 ## Plugin ecosystem
 

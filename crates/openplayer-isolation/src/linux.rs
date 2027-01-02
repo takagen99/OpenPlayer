@@ -171,6 +171,10 @@ impl Pipe {
             input,
         };
         let (role, mode) = io.recv::<(Role, AccessMode)>()?;
+        #[cfg(feature = "snap-store")]
+        if mode == AccessMode::Sandbox && !cfg!(test) {
+            crate::snap::restrict(role)?;
+        }
         configure_access(mode)?;
         let inbox = Inbox {
             socket,

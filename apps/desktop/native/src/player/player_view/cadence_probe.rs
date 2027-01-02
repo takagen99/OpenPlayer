@@ -14,10 +14,13 @@ use openplayer_plugin_sdk::FrameGenerationFactor;
 use serde_json::{Value, json};
 
 use super::PlayerView;
+mod browser_selection;
 mod color_bars;
 mod interaction;
 mod memory;
+mod monitor;
 pub(super) mod package_drop;
+mod panels;
 mod seek;
 pub(super) mod settings;
 mod shelf_scroll;
@@ -461,6 +464,9 @@ async fn exercise(
         );
         return Ok(());
     }
+    if let Some(mode) = variant.strip_prefix("monitor-") {
+        return monitor::exercise(window, cx, mode).await;
+    }
     if variant == "seek-monitor" {
         // Use a local clip at least 60 s long. Exercise the actual shortcut,
         // including the gap between the last preview and precise positioning.
@@ -543,8 +549,7 @@ async fn exercise(
     }
     if variant == "presentation250" {
         window.update(cx, |v, _, cx| {
-            v.monitor = true;
-            cx.notify();
+            v.set_monitor(true, cx);
         })?;
         for _ in 0..4 {
             cx.background_executor()
